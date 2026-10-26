@@ -1,0 +1,104 @@
+# ---- 映剧AI 后端配置（本地联调）----
+# DB：[2026-10-10 起] 表结构由 Flyway 自动维护（脚本在 classpath:db/migration），
+#     首次对一个空库启动会自动建全部表；存量库需先打基线（docker-deploy/db/flyway_baseline_existing.sql）。
+#     不再需要手工执行 sql/schema_mysql.sql（该文件已与生产基线漂移，仅作历史参考）。
+# 启动：JAVA_HOME=D:\java\jdk-17.0.20.1+1  mvn spring-boot:run
+server:
+  port: 8080
+  servlet:
+    context-path: /
+
+spring:
+  application:
+    name: yingju-api
+  # [2026-10-10 Flyway] 数据库结构自动迁移 —— 迁移脚本在 classpath:db/migration，随 jar 打包发布。
+  #   生产部署只需 docker compose pull && up -d，后端启动时自动把表结构升到最新，无需人工执行 SQL。
+  #   ⚠️ 三条铁律：
+  #     1) 已执行过的迁移文件**不能再改**（checksum 变化会被 validate-on-migrate 拦住启动）→ 要改就加新版本文件；
+  #     2) 版本号递增（V3__、V4__……），不要跳号或往回改；
+  #     3) 存量库首次接入需先打基线（见 docker-deploy/db/flyway_baseline_existing.sql）。
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    # 存量库（已有表）首次接入：把 V1 记为「已存在」，从 V2 开始增量执行；全新库则从 V1 正常建表
+    baseline-on-migrate: true
+    baseline-version: 1
+    baseline-description: baseline
+    # 校验迁移脚本可执行性与命名规范（历史 checksum 不做严格校验，避免老脚本被改过就起不来）
+    validate-on-migrate: true
+    validate-migration-naming: true
+    # 禁止乱序：必须按版本号顺序执行
+    out-of-order: false
+  datasource:
+    # [本地联调修正] characterEncoding 必须为 Java 字符集名 UTF-8（Connector/J 8.x 自动映射 utf8mb4），原 utf8mb4 直接抛 UnsupportedEncodingException
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_DB:yingju}?useUnicode=true&characterEncoding=UTF-8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PWD:}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 2
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PWD:}
+      timeout: 3s
+  jackson:
+    time-zone: Asia/Shanghai
+    date-format: yyyy-MM-dd HH:mm:ss
+    default-property-inclusion: non_null
+  servlet:
+    multipart:
+      # [v221] 20MB → 70MB：参考视频上传（业务层单文件限 60MB，官方只认 mp4/mov）
+      max-file-size: 70MB
+      max-request-size: 80MB
+  web:
+    resources:
+      static-locations: classpath:/static/
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    default-enum-type-handler: org.apache.ibatis.type.EnumOrdinalTypeHandler
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    banner: false
+    db-config:
+      id-type: input            # 主键由应用层生成（UUID 字符串 / 自增）
+      table-underline: true
+
+# 会话滑动续期参数（对齐线上：剩余 <15 天静默延长至 30 天）
+yingju:
+  session:
+    ttl-days: 30
+    slide-threshold-days: 15
+  storage:
+    # [v120] 存储实现开关：local=本地磁盘（默认，联调）/ minio=MinIO 对象存储（云端模型可直接下载公网图，不走 base64）
+    type: local
+    local-dir: ./uploads          # 本地文件存储根目录（OSS 后置，先本地直读联调）
+    public-base: http://localhost:8080/files   # 本地文件公网映射前缀
+    minio:
+      endpoint: http://localhost:9000    # MinIO 服务地址（连云服务器时改为其公网 IP/域名）
+      access-key: minioadmin
+      secret-key: minioadmin
+      bucket: yingju
+      # MinIO 对象的公网访问前缀（模型 API 要能下载；连云服务器时改 http://<公网IP或域名>:9000 或 Nginx 反代地址）
+      public-base: http://localhost:9000/yingju
+  render:
+    ffmpeg-bin: ./ffmpeg/bin/ffmpeg.exe   # 成片合成 FFmpeg 可执行文件路径
+  # [B6] 视频拆解（外链/上传 → 剧本初稿）：抖音解析用 Chrome 无头浏览器 + 视觉模型理解画面
+  reverse:
+    chrome-bin: ""                # Chrome/Edge 可执行文件；留空自动探测（Windows: Chrome/Edge；Linux: google-chrome/chromium）
+    # [v246] 云端 2 核实测：vtb=20000 需 103s+ 真实时间（必超时）；vtb=6000 需 53s 且 DOM 完整含 video 直链。
+    #        注意 vtb 是「虚拟时钟快进量」，越大真实 CPU 耗时越长（2 核撑不住），并非越大越稳。
+    virtual-time-budget-ms: 6000  # Chrome 页面渲染等待预算（太小会拿不到 video 直链）
+    # [v246] dump-dom 进程等待上限，与 vtb 解耦。原为 vtb+30000=50s < 云端实际 53~62s → 每次必然超时。
+    wait-timeout-ms: 150000
+    work-dir: ""                  # 临时目录；留空用系统临时目录下的 yingju-reverse
+    vision-model: qwen3.8-max     # 视觉理解模型（唯一实测可用通道：8api 的 qwen3.8-max 系列）
+    vision-provider-id: ""        # 指定供应商 id；留空自动选（优先 type=llm 且 url 含 8api 的）
+
+logging:
+  level:
+    com.yingju: debug

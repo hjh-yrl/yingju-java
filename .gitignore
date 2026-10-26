@@ -1,0 +1,33 @@
+target/
+uploads/
+*.log
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# 本地调试临时目录（含 .token / 密码备份 / mock 脚本 / 内置 maven 安装包，严禁入库）
+.tools/
+jartmp-build/
+*.tmp
+.tmp-*
+
+# 本地验证/打包产物（不入库）
+ffmpeg/
+*.exit
+*.gz
+proc*.txt
+
+# 本地配置覆盖（可能含真实口令，不入库）
+application-local.yml
+application-local.yaml
+application-local.properties
+*-local.yml
+.env
+
+# 证书/密钥
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore

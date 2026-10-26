@@ -1,0 +1,106 @@
+package com.yingju.controller;
+
+import com.yingju.common.ApiException;
+import com.yingju.dto.Dtos;
+import com.yingju.security.LoginUser;
+import com.yingju.security.UserContext;
+import com.yingju.service.ScriptGenService;
+import com.yingju.service.ScriptImportService;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
+
+import java.io.IOException;
+
+/** 剧本相关（/script/generate、/script/template、/script/import 全部需登录） */
+@RestController
+public class ScriptController {
+
+    private final ScriptGenService scriptGenService;
+    private final ScriptImportService scriptImportService;
+
+    public ScriptController(ScriptGenService scriptGenService, ScriptImportService scriptImportService) {
+        this.scriptGenService = scriptGenService;
+        this.scriptImportService = scriptImportService;
+    }
+
+    /** POST /script/generate：真实 LLM 生成（可续写），计费/快照/流水同事务语义对齐线上 */
+    @PostMapping("/script/generate")
+    public Dtos.ScriptGenResp generate(@RequestBody Dtos.ScriptGenReq req) {
+        return scriptGenService.generate(user(), req);
+    }
+
+    /** POST /script/characters/expand：AI 通读剧本生成角色描述（可指定 chat 模型），计费不落库 */
+    @PostMapping("/script/characters/expand")
+    public Dtos.CharacterDescExpandResp expandCharacter(@RequestBody Dtos.CharacterDescExpandReq req,
+                                                        @RequestParam("project_id") String projectId) {
+        return scriptGenService.expandCharacterDescription(user(), projectId, req);
+    }
+
+    /**
+     * [v187] POST /script/characters/expand-all：一键生成全部角色描述。
+     *
+     * <p>异步受理：立刻返回父任务 id（任务中心据此折叠出 N 个角色子任务），
+     * 后端在 {@link ScriptGenService} 里并行跑并**逐条落库**。
+     * 替代原先「前端串行 for 循环调 N 次同步接口、整批跑完才保存」的老链路
+     * —— 那条链路有三个实测缺陷：不进任务列表、30 个角色要等 8.5 分钟、中途刷新全丢。
+     */
+    @PostMapping("/script/characters/expand-all")
+    public Dtos.CharacterExpandAllResp expandAllCharacters(@RequestBody(required = false) Dtos.CharacterExpandAllReq req,
+                                                           @RequestParam("project_id") String projectId) {
+        return scriptGenService.expandAllCharacterDescriptions(user(), projectId, req);
+    }
+
+    /** [v173-需求5] POST /script/episodes/rewrite：真实 LLM 重写指定集并落库（此前是空实现，只扣费） */
+    @PostMapping("/script/episodes/rewrite")
+    public Dtos.ScriptRewriteResp rewriteEpisode(@RequestBody Dtos.ScriptRewriteReq req) {
+        return scriptGenService.rewriteEpisode(user(), req);
+    }
+
+    /** GET /script/template：下载导入模板 .docx */
+    @GetMapping("/script/template")
+    public ResponseEntity<byte[]> template() {
+        byte[] bytes = scriptImportService.templateBytes();
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+                .header(HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=\"yingju-script-template.docx\"; filename*=UTF-8''"
+                                + java.net.URLEncoder.encode("映剧AI剧本导入模板.docx", java.nio.charset.StandardCharsets.UTF_8))
+                .body(bytes);
+    }
+
+    /** POST /script/import（multipart: project_id + file；.docx/.md/.txt ≤5MB） */
+    @PostMapping("/script/import")
+    public Dtos.ScriptImportResp importScript(@RequestParam("project_id") String projectId,
+                                              @RequestParam("file") MultipartFile file,
+                                              /* [v255] 可选：导入后是否自动潜发资产生成。
+                                                 缺省 true —— 剧本页不传，行为与历史一致（零回归）；
+                                                 AI 助手按用户在确认卡上的勾选显式传 true/false。 */
+                                              @RequestParam(value = "auto_assets", required = false,
+                                                      defaultValue = "true") boolean autoAssets) {
+        if (file == null || file.isEmpty()) {
+            throw ApiException.badRequest("缺少上传文件");
+        }
+        try {
+            return scriptImportService.importFile(user(), projectId,
+                    file.getOriginalFilename() == null ? "" : file.getOriginalFilename(), file.getBytes(),
+                    autoAssets);
+        } catch (IOException e) {
+            throw ApiException.badRequest("文件解析失败：" + e.getMessage());
+        }
+    }
+
+    private LoginUser user() {
+        LoginUser u = UserContext.get();
+        if (u == null) {
+            throw ApiException.authExpired();
+        }
+        return u;
+    }
+}
