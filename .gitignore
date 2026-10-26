@@ -31,3 +31,7 @@ application-local.properties
 *.p12
 *.jks
 *.keystore
+
+# 本地测试残留
+# 补充：testcover 测试截图
+testcover*.jpg
