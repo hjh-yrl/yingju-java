@@ -153,6 +153,8 @@ public class ShotGenService {
 
     /** [v236] 视频复刻：参考视频去原声 + 裁时长（送上游前处理，不动原文件） */
     private final ReplicaMediaService replicaMedia;
+    /** [v271] skill 库：分镜生成时按项目注入内容方法论 */
+    private final SkillLibraryService skillLibraryService;
 
     public ShotGenService(ShotMapper shotMapper, SceneMapper sceneMapper, EpisodeMapper episodeMapper,
                           ProjectService projectService, UserMapper userMapper, TenantMapper tenantMapper,
@@ -169,6 +171,8 @@ public class ShotGenService {
                           PromptTemplateService promptTemplateService,
                           /* [v236] 视频复刻：参考视频去原声（送上游前剥音轨） */
                           ReplicaMediaService replicaMedia,
+                          /* [v271] skill 库：按项目注入内容方法论（词库/轴线/语速/自检） */
+                          SkillLibraryService skillLibraryService,
                           @Value("${yingju.render.ffmpeg-bin:./ffmpeg/bin/ffmpeg.exe}") String ffmpegBin) {
         this.shotMapper = shotMapper;
         this.sceneMapper = sceneMapper;
@@ -195,12 +199,26 @@ public class ShotGenService {
         this.lensService = lensService;
         this.promptTemplateService = promptTemplateService;   // [v174-需求9]
         this.replicaMedia = replicaMedia;   // [v236]
+        this.skillLibraryService = skillLibraryService;   // [v271]
         this.ffmpegBin = ffmpegBin;
     }
 
+    /**
+     * LLM 返回的单个分镜（内部传输结构）。
+     *
+     * <p>[v271] 后 6 个字段来自 skill 库（ClipShot-MANJU）：构图 / 光影 / 漫画特效 / 转场 / 备注 / 语速。
+     * <b>必须在这里声明</b> —— record 没有的字段在解析时会被静默丢弃，
+     * 表现是「prompt 里要求了、模型也返回了、但数据库里全是空」，最难查的一类问题。
+     *
+     * <p>{@code voiceRate} 是**字/秒**（4 = 平静叙事），不是倍率。落库前由
+     * {@link #voiceRateToTtsSpeed(double)} 换算成 {@code shots.tts_speed}（0.5~2 的倍率）。
+     * 直接把它写进 tts_speed 会得到 4 倍速的配音 —— 这是本次接入最容易踩的雷。
+     */
     private record GenShot(String title, String shotSize, String cameraMovement, String visualDescription,
                            String motionDescription, String characterAction, String dialogue, String narration,
-                           double durationSec, String startCharacterState, String endCharacterState) {
+                           double durationSec, String startCharacterState, String endCharacterState,
+                           String composition, String lightingTone, String comicEffect,
+                           String transition, String remark, double voiceRate) {
     }
 
     /* ================= POST /shots/generate ================= */
@@ -726,6 +744,16 @@ public class ShotGenService {
                     ? "" : "\n- 补充要求：" + extraPrompt);
             String prompt = promptTemplateService.applyOrDefault(PromptTemplateService.NODE_STORYBOARD,
                     defaultPrompt, sbVars);
+            /* [v271] 追加项目选定的 skill（内容方法论：词库、轴线、反应镜、语速、自检规则）。
+               无可用 skill → 返回 null → prompt 原样，行为与改造前完全一致。
+               放在模板之后：模板管「分几镜、字段长什么样」，skill 管「按什么口径写」，
+               后者更细，冲突时应当以它为准，所以拼在最后并显式声明优先级。 */
+            String skillBlock = skillLibraryService.renderForNode(
+                    PromptTemplateService.NODE_STORYBOARD, projectId, user.tenantId());
+            if (skillBlock != null && !skillBlock.isBlank()) {
+                prompt = prompt + "\n\n以下为本次启用的技能口径。"
+                        + "若与上面的要求冲突，**以技能口径为准**。" + skillBlock;
+            }
             ModelGatewayService.ChatResult res = gateway.invokeChat(modelRow, prompt, user.id(), "分镜脚本", null);
             if (res.provider() != null && res.provider().getName() != null && !res.provider().getName().isBlank()) {
                 providerName = res.provider().getName();
@@ -866,6 +894,13 @@ public class ShotGenService {
                → 前端 9 项下拉框匹配不到 → 运镜字段显示空白（用户反馈「运镜没生成出来」）。
                归一化后「缓慢推进」→「推」、「跟拍」→「跟」、识别不了的 →「固定」。 */
             s.setCameraMovement(DirectorDict.normMovement(g.cameraMovement()));
+            /* [v271] skill 带来的 5 个维度。模型没给就是空串，
+               不做「猜一个默认值」—— 前端显示空白比显示假值好排查。 */
+            s.setComposition(slice(nz(g.composition()), 32));
+            s.setLightingTone(slice(nz(g.lightingTone()), 32));
+            s.setComicEffect(slice(nz(g.comicEffect()), 32));
+            s.setTransition(slice(nz(g.transition()), 32));
+            s.setRemark(slice(nz(g.remark()), 200));
             s.setVisualDescription(slice(nz(g.visualDescription()), 500));
             s.setMotionDescription(slice(nz(g.motionDescription()), 300));
             s.setCameraMovementDescription("");
@@ -879,7 +914,10 @@ public class ShotGenService {
             s.setPromptImage("");
             s.setPromptVideo(slice(nz(g.visualDescription()), 500));
             s.setTtsVoice(voices[i % voices.length]);
-            s.setTtsSpeed(BigDecimal.valueOf(1.0));
+            /* [v271] 语速：以前恒 1.0。现在按 skill 给的 voiceRate（字/秒）换算成倍率。
+               ⚠️ voiceRate 是「字/秒」不是倍率，直接写库会变成 4 倍速 —— 见 voiceRateToTtsSpeed 注释。
+               没装 skill 时 voiceRate=0 → 仍是 1.0，行为不变。 */
+            s.setTtsSpeed(BigDecimal.valueOf(voiceRateToTtsSpeed(g.voiceRate())));
             /* [v193-需求3] 分镜时长由 LLM 依剧本实际内容决定（g.durationSec()，在 parseShotsJson
                里已按剧本设定 + 台词读得完两条约束定好）。
                改动前（v149~v192）：无条件调 shotDurationForDialogue 重算且下界硬钳到 shotAvg →
@@ -3347,8 +3385,15 @@ public class ShotGenService {
                 double llmDur = n.path("durationSec").asDouble(0);
                 /* [v140] dialogue 统一承载对白 + 旁白（LLM 已按要求用（旁白）前缀标记旁白） */
                 String dlg = slice(nz(n.path("dialogue").asText()), 800);
-                double d = resolveShotDuration(llmDur, dialogueNeedSeconds(dlg, dialogueSpeed),
-                        shotMax, shotAvg);
+                /* [v271] skill 给了 voiceRate（字/秒）时，台词托底按这个语速算：
+                   「激动争吵 5.5 字/秒」的台词比「低沉 3 字/秒」同字数更快读完，
+                   用统一倍率算会把激动的镜头判成「时长不够」。
+                   voiceRate<=0（没装 skill 或模型没给）时**完全走原路径**，行为与改造前一致。 */
+                double voiceRate = n.path("voiceRate").asDouble(0);
+                double need = voiceRate > 0
+                        ? dialogueNeedSecondsAtRate(dlg, voiceRate)
+                        : dialogueNeedSeconds(dlg, dialogueSpeed);
+                double d = resolveShotDuration(llmDur, need, shotMax, shotAvg);
                 String act = slice(nz(n.path("characterAction").asText()), 300);
                 String title = slice(nz(n.path("title").asText(), ""), 60);
                 if (title.isBlank()) {
@@ -3362,7 +3407,15 @@ public class ShotGenService {
                         slice(nz(n.path("motionDescription").asText()), 300),
                         act, dlg, "", d,
                         slice(nz(n.path("startCharacterState").asText()), 300),
-                        slice(nz(n.path("endCharacterState").asText()), 300)));
+                        slice(nz(n.path("endCharacterState").asText()), 300),
+                        /* [v271] skill 的 5 个维度 + 语速。模型没给时留空，
+                           前端显示为空列，不会伪造默认值 —— 假数据比空更难发现。 */
+                        slice(nz(n.path("composition").asText()), 32),
+                        slice(nz(n.path("lightingTone").asText()), 32),
+                        slice(nz(n.path("comicEffect").asText()), 32),
+                        slice(nz(n.path("transition").asText()), 32),
+                        slice(nz(n.path("remark").asText()), 200),
+                        voiceRate));
             }
         }
         return out;
@@ -3418,6 +3471,49 @@ public class ShotGenService {
         double charsPerSec = Math.max(1.0, speed * 3.0);
         return chars / charsPerSec;
     }
+
+    /**
+     * [v271] 按 skill 给的**字/秒**直接算台词所需时长。
+     *
+     * <p>与 {@link #dialogueNeedSeconds} 的区别：后者吃的是「倍率」（1.25 → 3.75 字/秒），
+     * 这里吃的是 skill 的「平静 4 字/秒 / 激动 5.5 字/秒」这种绝对值。
+     * 两条口径不能混：把 4 当倍率算会得到 12 字/秒，台词全部被判成「读得完」，时长严重不足。
+     */
+    private static double dialogueNeedSecondsAtRate(String dialogue, double charsPerSec) {
+        double chars = countSpokenChars(dialogue);
+        if (chars <= 0) {
+            return 0;
+        }
+        return chars / Math.max(1.0, charsPerSec);
+    }
+
+    /**
+     * [v271] skill 的 {@code voiceRate}（字/秒）→ {@code shots.tts_speed}（倍率）。
+     *
+     * <p>🔴 这是本次接入最容易出事的一处换算：
+     * <ul>
+     *   <li>skill 说的是「平静叙事 4 字/秒」，模型会原样返回 {@code voiceRate: 4}</li>
+     *   <li>{@code tts_speed} 是**倍率**，VoiceService 侧限 0.5~2.0，1.0 = 正常语速</li>
+     *   <li>把 4 直接写进 tts_speed → 4 倍速配音，整集报废（而且不报错，只是听起来像快进）</li>
+     * </ul>
+     *
+     * <p>基准取 {@link #TTS_BASE_CHARS_PER_SEC} = 3.75 字/秒，
+     * 与系统现行 {@code dialogueSpeed 默认 1.25 × 3} 完全对齐 ——
+     * 这样「skill 说 4 字/秒」≈「1.07 倍速」，与旧的固定 1.0 相比只快 7%，不会让老项目听起来突变。
+     *
+     * @param voiceRate 字/秒；{@code <= 0} 时返回 1.0（正常语速）
+     */
+    static double voiceRateToTtsSpeed(double voiceRate) {
+        if (voiceRate <= 0) {
+            return 1.0;
+        }
+        double speed = voiceRate / TTS_BASE_CHARS_PER_SEC;
+        /* 夹到语音服务支持的范围，越界会被上游拒绝 */
+        return Math.max(0.5, Math.min(2.0, speed));
+    }
+
+    /** [v271] TTS 语速基准：3.75 字/秒 = 现行 dialogueSpeed 默认 1.25 × 3，两处必须一致 */
+    private static final double TTS_BASE_CHARS_PER_SEC = 3.75;
 
     /**
      * [v193-需求3] 落库时的分镜时长：**优先采用 LLM 已算好的时长**（{@link #resolveShotDuration}
@@ -3885,7 +3981,10 @@ public class ShotGenService {
             String title = ShotLensService.semanticTitle(dialogue, "", t[4], "镜头" + (i + 1));
             out.add(new GenShot(title, t[0], t[1],
                     nz(sc.getTitle()) + "：" + t[0] + "，" + t[4], t[2] + "，" + t[3], t[4],
-                    dialogue, "", Math.round(dur * 2) / 2.0, "", ""));
+                    dialogue, "", Math.round(dur * 2) / 2.0, "", "",
+                    /* [v271] 本地兜底路径不经过 LLM，skill 的 5 个维度拿不到 → 留空；
+                       voiceRate=0 让 tts_speed 保持 1.0，与改造前一致。 */
+                    "", "", "", "", "", 0));
         }
         return out;
     }

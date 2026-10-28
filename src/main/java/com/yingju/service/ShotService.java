@@ -196,6 +196,13 @@ public class ShotService {
         if (has(body, "cameraMovementDescription")) shot.setCameraMovementDescription(text(body, "cameraMovementDescription"));
         if (has(body, "characterAction")) shot.setCharacterAction(text(body, "characterAction"));
         if (has(body, "originalDialogue")) shot.setOriginalDialogue(text(body, "originalDialogue"));
+        /* [v271] skill 的 5 个维度：允许手改（用户/AI 助手都可能调整）。
+           不接这 5 行的话，前端提交了也会被静默忽略 —— 界面看起来保存成功、刷新后变回原值。 */
+        if (has(body, "composition")) shot.setComposition(text(body, "composition"));
+        if (has(body, "lightingTone")) shot.setLightingTone(text(body, "lightingTone"));
+        if (has(body, "comicEffect")) shot.setComicEffect(text(body, "comicEffect"));
+        if (has(body, "transition")) shot.setTransition(text(body, "transition"));
+        if (has(body, "remark")) shot.setRemark(text(body, "remark"));
         if (has(body, "refImages")) shot.setRefImages(raw(body, "refImages"));
         if (has(body, "refVideoUrl")) shot.setRefVideoUrl(text(body, "refVideoUrl"));
         /* [v221] 参考视频列表（≤3 段）：落 JSON 列，并把旧单值列同步成第一段

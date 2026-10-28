@@ -228,7 +228,10 @@ public final class Dtos {
             List<String> refVideoUrls, List<String> linkedAssets,
             JsonNode generationParams, String firstFrameUrl,
             /* [v151] 图生视频尾帧图（首尾帧模式用），与 firstFrameUrl 配对 */
-            String lastFrameUrl) {
+            String lastFrameUrl,
+            /* [v271] skill 库带来的 5 个维度（ClipShot-MANJU 的表格列）；无 skill 时为空串 */
+            String composition, String lightingTone, String comicEffect,
+            String transition, String remark) {
     }
 
     public record ShotResp(ShotDto shot) {
@@ -1495,5 +1498,60 @@ public final class Dtos {
      * @param idempotent true = 命中了「同一段参考视频刚刚建过」的兜底，返回的是已有项目
      */
     public record DanceCommitResp(String projectId, String shotId, Boolean idempotent) {
+    }
+
+    /* ==================== [v271] skill 库 ==================== */
+
+    /** skill 列表项：**不含正文**（列表里几十条正文会有几百 KB，编辑时再用 detail 取）。 */
+    public record SkillDto(String id, String code, String name, String description, String node,
+                           String version, String source, Integer enabled, String scope,
+                           String tenantId, Integer priority, Integer charCount,
+                           String createdAt, String updatedAt) {
+    }
+
+    public record SkillListResp(List<SkillDto> items) {
+    }
+
+    public record SkillVersionDto(String id, String version, String name, String note, String createdAt) {
+    }
+
+    /** 详情：正文 + 版本历史 + 已绑定的项目（回显用） */
+    public record SkillDetailResp(SkillDto skill, String body,
+                                  List<SkillVersionDto> versions, List<String> boundProjectIds) {
+    }
+
+    /**
+     * 保存（新建/更新）。
+     *
+     * <p>{@code id} 为空 = 新建；非空 = 更新（更新会自动写一条版本历史）。
+     * {@code note} 是本次改动备注，写进版本历史，回滚时看得懂。
+     */
+    public record SkillSaveReq(String id, String code, String name, String description, String node,
+                               String version, Integer enabled, String scope, Integer priority,
+                               String body, String note) {
+    }
+
+    /**
+     * 导入 .md。
+     *
+     * <p>{@code node} 由后台下拉选择传进来 —— **不从 frontmatter 猜**：
+     * 标准 SKILL.md 里没有「绑定到哪个节点」这个概念，猜错就是静默不生效。
+     */
+    public record SkillImportReq(String filename, String content, String node) {
+    }
+
+    /** 校验结果：errors 阻塞保存；warnings 只提示不拦。 */
+    public record SkillValidateResp(Boolean ok, List<String> errors, List<String> warnings) {
+    }
+
+    /** 校验入参：id 是编辑场景下传自身 id，避免与自己比出「冲突」 */
+    public record SkillValidateReq(String id, String node, String body) {
+    }
+
+    /** 项目绑定 skill（全量覆盖：传空列表 = 清空，回到全局默认） */
+    public record SkillBindReq(List<String> skillIds) {
+    }
+
+    public record SkillBindResp(List<String> skillIds) {
     }
 }

@@ -26,6 +26,18 @@ public class Shot {
     private String shotSize;
     /** 运镜 */
     private String cameraMovement;
+    /* ===== [v271] skill 库带来的 5 个维度（ClipShot-MANJU 要求的表格列） =====
+       与 shot_size / camera_movement 同一口径：NOT NULL DEFAULT ''，不让前端到处判 null。 */
+    /** 构图：三分/中心/框架/对角线/上下分割 */
+    private String composition;
+    /** 光影色调：冷调悬疑/暖调治愈/高饱和漫画/… */
+    private String lightingTone;
+    /** 漫画特效：速度线/冲击线/冷汗/…；无则「无」 */
+    private String comicEffect;
+    /** 转场：硬切/淡入淡出/书页翻页/… */
+    private String transition;
+    /** 备注标记：钩子镜头/反应镜/定格悬念/…（多个用 / 分隔） */
+    private String remark;
     private String promptImage;
     private String promptVideo;
     private String dialogue;

@@ -264,7 +264,10 @@ public final class Mappers {
                 refVideoList(s),
                 parseStringArray(s.getLinkedAssets()),
                 parseNode(s.getGenerationParams()), StorageUrlRewriter.rewrite(nz(s.getFirstFrameUrl())),
-                StorageUrlRewriter.rewrite(nz(s.getLastFrameUrl())));  /* [v151] 尾帧图 */
+                StorageUrlRewriter.rewrite(nz(s.getLastFrameUrl())),  /* [v151] 尾帧图 */
+                /* [v271] skill 的 5 个维度：老数据是空串，前端按「未生成」显示即可 */
+                nz(s.getComposition()), nz(s.getLightingTone()), nz(s.getComicEffect()),
+                nz(s.getTransition()), nz(s.getRemark()));
     }
 
     private static String nz(String v) {

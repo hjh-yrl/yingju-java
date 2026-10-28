@@ -90,6 +90,37 @@ public class PromptTemplateService {
     /** 跳舞复刻：增强模式提示词 */
     public static final String NODE_REPLICA_PROMPT_ENHANCE = "replica_prompt_enhance";
 
+    /**
+     * [v271] 合法的节点码全集 —— skill 库绑定节点时必须落在这个集合里。
+     *
+     * <p>🔴 为什么要有这个校验：外部导入的 skill 如果把 node 写成中文「分镜生成」，
+     * 保存能成功、列表也看得见、开关也打得开，**但永远不会被渲染到**。
+     * 用户会以为启用了，实际一个字都没生效 —— 这种「静默不生效」比报错难查十倍。
+     * 所以宁可导入时就拒收，也不要让它带着错值入库。
+     *
+     * <p>🔴 节点码分散在两处：本类（资产/剧本/分镜/提示词）+ {@code ScriptWorkflowService}
+     * （剧本五阶段）。**漏掉后一半，五阶段节点会被判成非法** —— 这个集合必须两边都覆盖，
+     * 新增节点时两边都要来加一次。
+     */
+    public static java.util.Set<String> allNodes() {
+        return java.util.Set.of(
+                /* 本类 */
+                NODE_SCRIPT_GENERATE, NODE_SCRIPT_CHARACTER, NODE_SCRIPT_REWRITE,
+                NODE_STORYBOARD, NODE_LENS,
+                NODE_VIDEO_REVERSE, NODE_PROMPT_EXPAND, NODE_PROMPT_OPTIMIZE, NODE_STYLE_LAYER,
+                NODE_ASSET_EXTRACT,
+                NODE_ASSET_REVERSE_OUTFIT, NODE_ASSET_REVERSE_HAIR, NODE_ASSET_REVERSE_SHOES,
+                NODE_REPLICA_PROMPT_STANDARD, NODE_REPLICA_PROMPT_ENHANCE,
+                /* [v271] ScriptWorkflowService 里的五阶段 + 角色描绘 */
+                com.yingju.service.workflow.ScriptWorkflowService.NODE_BRAINSTORM,
+                com.yingju.service.workflow.ScriptWorkflowService.NODE_OUTLINE,
+                com.yingju.service.workflow.ScriptWorkflowService.NODE_BEAT_SHEET,
+                com.yingju.service.workflow.ScriptWorkflowService.NODE_DRAFT,
+                com.yingju.service.workflow.ScriptWorkflowService.NODE_POLISH,
+                com.yingju.service.workflow.ScriptWorkflowService.NODE_CAST_PROFILE,
+                com.yingju.service.workflow.ScriptWorkflowService.NODE_CAST_PROFILE_EXTRA);
+    }
+
     /* ================= admin CRUD ================= */
 
     /** 列表：全部节点（可按 node / purpose 过滤），按 node + sort_no 排序 */
