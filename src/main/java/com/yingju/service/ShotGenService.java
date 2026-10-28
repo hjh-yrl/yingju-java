@@ -751,8 +751,24 @@ public class ShotGenService {
             String skillBlock = skillLibraryService.renderForNode(
                     PromptTemplateService.NODE_STORYBOARD, projectId, user.tenantId());
             if (skillBlock != null && !skillBlock.isBlank()) {
+                /* [v271] 拼接时必须补两件事，缺一件这个 skill 就白装：
+                   ① **输出格式优先级**：skill 原文写「固定输出表头…必须表格，不自由发挥」，
+                      而本系统要的是纯 JSON。不显式声明的话模型照 skill 输出 markdown 表格 →
+                      parseShotsJson 直接抛异常，用户看到的是「分镜生成失败」。这是最要命的一种冲突。
+                   ② **列 → JSON 字段映射**：skill 的列名（构图/光影色调/配音语速…）与字段名不同，
+                      不给映射模型不会自己对应，结果就是 record 里新加的 5 个字段全空。 */
                 prompt = prompt + "\n\n以下为本次启用的技能口径。"
-                        + "若与上面的要求冲突，**以技能口径为准**。" + skillBlock;
+                        + "与上面的要求冲突时**以技能口径为准**，但**输出格式一律例外**："
+                        + "必须严格按上面指定的 JSON 结构返回；技能里写的「表格」只是说明需要哪些列，"
+                        + "**不要真的输出 markdown 表格、不要输出散文、不要加代码块标记**。\n"
+                        + "技能里的列必须按下面对应关系写成 JSON 字段（字段名一个字都不能改）：\n"
+                        + "  时长→durationSec（秒，取 0.5 的倍数）｜景别→shotSize｜运镜→cameraMovement｜"
+                        + "构图→composition｜画面内容→visualDescription｜运动→motionDescription｜"
+                        + "人物动作→characterAction｜台词/字幕→dialogue｜"
+                        + "配音语速→voiceRate（填数字，单位**字/秒**，如 4 或 5.5，**绝对不要填倍率**）｜"
+                        + "光影色调→lightingTone｜漫画特效→comicEffect｜转场→transition｜备注→remark\n"
+                        + "镜号不用输出（系统按数组顺序自动编号）。"
+                        + skillBlock;
             }
             ModelGatewayService.ChatResult res = gateway.invokeChat(modelRow, prompt, user.id(), "分镜脚本", null);
             if (res.provider() != null && res.provider().getName() != null && !res.provider().getName().isBlank()) {
