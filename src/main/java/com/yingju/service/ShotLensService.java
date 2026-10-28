@@ -839,6 +839,13 @@ public class ShotLensService {
             if (p.isEmpty()) {
                 continue;
             }
+            /* [v274] 🔴 以 △/▲/○ 开头的整段是**画面描述段**，里面的单元都不算台词。
+               这是比「猜方括号里的词」更硬的依据 —— 剧本用 △ 明确声明了这一行是画面描述，
+               哪怕它里面带冒号（`△ [特写] 微信弹出苏薇的文字：别来国贸`）也不是台词。
+               不认这条的话，这类行会被 speakerColon 判成对白，句数虚高（实测 66 句里 30 句是动作）。
+               例外：单元以 **【** 开头时仍走正常归类 —— 那是「内联格式」的台词标记
+               （`△ 林深推开门。【林深】执行归零`），方括号 [景别] 才是画面描述。 */
+            boolean actionPara = isActionPara(p);
             for (String unit : splitScriptUnits(p)) {
                 String u = unit.trim();
                 /* [v138] 纯演出指示行（如「【旁白】【片段结束，黑屏】」）既不可播报也不该当动作，
@@ -846,13 +853,26 @@ public class ShotLensService {
                 if (u.isEmpty() || isStageMarkLine(u)) {
                     continue;
                 }
-                ScriptLine ln = classify(u);
+                ScriptLine ln = (actionPara && !u.startsWith("【"))
+                        ? new ScriptLine(u, SL_KIND_ACTION, "", u)
+                        : classify(u);
                 if (ln != null) {
                     out.add(ln);
                 }
             }
         }
         return out;
+    }
+
+    /** [v274] 是否是「画面描述段」：中文剧本约定 —— 以 △/▲/○ 等符号开头的行是动作/画面描述。
+     *  <p>这一条比按方括号里的词判断更可靠：景别词表不可能穷尽（`[推]`、`[拉背]`…），
+     *  但 △ 是作者显式写下的声明。 */
+    private static boolean isActionPara(String p) {
+        if (p == null || p.isEmpty()) {
+            return false;
+        }
+        char c = p.charAt(0);
+        return c == '△' || c == '▲' || c == '○' || c == '●' || c == '◇' || c == '◆';
     }
 
     /** [v138] 是否是「纯演出指示」行：剥掉【旁白】/【画外音】前缀后，整条被一对【】包裹、
@@ -931,8 +951,21 @@ public class ShotLensService {
             char closeCh = open == '【' ? '】' : ']';
             int close = t.indexOf(closeCh, 1);
             String mark = close > 1 ? t.substring(1, close) : "";
-            if (close > 1 && isMarker(mark) && !isActionMark(mark)) {
-                return new ScriptLine(t, SL_KIND_DIALOGUE, mark, stripLeadAct(t.substring(close + 1).trim()));
+            if (close > 1 && isMarker(mark)) {
+                String rest = t.substring(close + 1).trim();
+                if (!isActionMark(mark)) {
+                    return new ScriptLine(t, SL_KIND_DIALOGUE, mark, stripLeadAct(rest));
+                }
+                /* [v274] 🔴 动作标记（景别/运镜）后面，可能还挂着真正的台词：
+                   `[近景] 胡帕：我清醒。` 必须算对白，不能整行当动作丢掉。
+                   所以剥掉标记后**重新归类**，只有剩下还是动作才判 ACTION。
+                   注意 raw 仍保留原文（覆盖度匹配要用原文比对）。 */
+                ScriptLine inner = classify(rest);
+                if (inner != null
+                        && (SL_KIND_DIALOGUE.equals(inner.kind()) || SL_KIND_NARRATION.equals(inner.kind()))) {
+                    return new ScriptLine(t, inner.kind(), inner.speaker(), inner.text());
+                }
+                return new ScriptLine(t, SL_KIND_ACTION, "", t);
             }
             return new ScriptLine(t, SL_KIND_ACTION, "", t);
         }
@@ -964,7 +997,21 @@ public class ShotLensService {
 
     /** 场景类标记（【场景】【动作】【画面】…）应算 action 而不是「角色名」 */
     private static boolean isActionMark(String mark) {
-        for (String k : new String[]{"场景", "动作", "画面", "镜头", "时间", "地点", "音乐", "音效", "备注", "字幕"}) {
+        /* [v274] 🔴 必须包含**景别**与**运镜**。
+           剧本常见写法 `△ [中景] 胡帕把彩票摊在柜台上…`：parseScriptLines 会先按方括号切开，
+           得到 `[中景] 胡帕把…`；若「中景」不在本表里，就会被当成**角色名** → 整行动作描述
+           被判成 DIALOGUE。后果是连锁的：对白句数虚高（实测 66 句里有 30 句是动作）、
+           分镜数跟着虚高、时长估算把动作描写也读出来（2181 字正文被算成 1930 字台词）、
+           分镜对白里混进动作描写。
+           判据：不会有人拿「近景」「俯拍」当角色名，所以加进动作词表是安全的。 */
+        for (String k : new String[]{
+                /* 原有：剧本显式标记 */
+                "场景", "动作", "画面", "镜头", "时间", "地点", "音乐", "音效", "备注", "字幕",
+                /* [v274] 景别（AI 分镜/漫剧的受控词表，见 clipshot-manju skill） */
+                "远景", "全景", "中全景", "中景", "近景", "特写", "大特写",
+                /* [v274] 运镜 */
+                "固定", "固定机位", "慢推", "慢拉", "横移", "跟拍", "环绕",
+                "俯拍", "仰拍", "推镜", "拉镜", "定格", "手持", "航拍", "摇镜"}) {
             if (k.equals(mark)) {
                 return true;
             }
