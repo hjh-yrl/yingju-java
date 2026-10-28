@@ -3570,6 +3570,102 @@ public class ShotGenService {
         return Math.round(Math.max(MIN_SHOT_SEC, Math.min(cap, base)) * 2) / 2.0;
     }
 
+    /**
+     * [v273] 分镜生成前的**时长估算**：纯算术，不调模型、不扣积分、不落库。
+     *
+     * <p>为什么需要：剧本实际内容量和「剧集设定时长」经常差好几倍。实测一集 66 句对白
+     * 按 1.25x 语速读完需要 240 秒，而剧集时长设的是 60 秒 —— 这两个数不可能同时成立，
+     * 但用户只有在成片做出来之后才会发现。这里在点生成之前就把内容量算给界面看。
+     *
+     * <p>口径与真正的生成链路**完全同源**，不另写一套（另写一套必然漂移）：
+     * <ul>
+     *   <li>对白句数 = {@link ShotLensService#scriptUnits} 的单元数（对白+旁白，纯动作行不计）</li>
+     *   <li>有效字数 = {@link #countSpokenChars}（剔除「角色：」前缀与（旁白）标记）</li>
+     *   <li>语速 = {@code dialogueSpeed * 3} 字/秒（与 prompt 里 dialogueSpeed 约束同一个口径）</li>
+     *   <li>分镜数 = {@link #computeSceneShotQuota}（每分镜承载 shotAvg 秒台词、每幕保底 1 个）</li>
+     * </ul>
+     *
+     * <p>估算区间 = 台词秒数 + 每分镜 0.5~1 秒动作留白（下界取下沿、上界取上沿）。
+     * 注意这**不是**成片时长的精确值：它刻意不含片头片尾、转场停顿与空镜，
+     * 只回答「这一集的台词本身有多长」，用来跟剧集设定的目标时长做对比。
+     *
+     * @param targetDuration 用户当前设定的剧集时长，只用于算偏差，可为 null
+     */
+    public Dtos.DurationEstimateResp estimateDuration(String projectId, String episodeId,
+                                                      Double dialogueSpeed, Double shotAvgDuration,
+                                                      Double targetDuration) {
+        double speed = pos(dialogueSpeed, 1.25);
+        double shotAvg = pos(shotAvgDuration, 15.0);
+        double charsPerSec = Math.max(1.0, speed * 3.0);
+
+        List<Episode> allEps = episodeMapper.selectList(new LambdaQueryWrapper<Episode>()
+                .eq(Episode::getProjectId, projectId)
+                .orderByAsc(Episode::getEpisodeNo));
+        Episode targetEp = null;
+        if (episodeId != null && !episodeId.isBlank()) {
+            for (Episode e : allEps) {
+                if (e.getId().equals(episodeId)) {
+                    targetEp = e;
+                    break;
+                }
+            }
+        }
+        /* 与 generate 同样的容错：前端没指定（或指定了一个已删除的）剧集时取第一集。
+           这里不抛异常 —— 估算是「打开弹窗就显示」的辅助信息，不该因为它报错挡住生成。 */
+        if (targetEp == null && !allEps.isEmpty()) {
+            targetEp = allEps.get(0);
+        }
+        if (targetEp == null) {
+            return new Dtos.DurationEstimateResp(null, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                    round2(charsPerSec), targetDuration, null);
+        }
+
+        List<Scene> scenes = sceneMapper.selectList(new LambdaQueryWrapper<Scene>()
+                .eq(Scene::getEpisodeId, targetEp.getId())
+                .orderByAsc(Scene::getSceneNo));
+
+        int lines = 0;
+        int chars = 0;
+        for (Scene sc : scenes) {
+            List<ShotLensService.ScriptUnit> units = lensService.scriptUnits(nz(sc.getContent()));
+            lines += units.size();
+            /* 把该幕的所有单元拼回一段再统计字数，复用 countSpokenChars 里
+               「剔除角色名前缀 / （旁白）标记」的逻辑，避免两处口径不一致。 */
+            StringBuilder ub = new StringBuilder();
+            for (ShotLensService.ScriptUnit u : units) {
+                ub.append(u.raw() == null ? "" : u.raw()).append('\n');
+            }
+            chars += countSpokenChars(ub.toString());
+        }
+
+        int[] quota = computeSceneShotQuota(scenes, shotAvg, charsPerSec);
+        int shotCount = 0;
+        for (int q : quota) {
+            shotCount += q;
+        }
+
+        double speech = chars <= 0 ? 0 : chars / charsPerSec;
+        double est = speech + shotCount * 0.75;
+        double min = speech + shotCount * 0.5;
+        double max = speech + shotCount;
+        /* 偏差只在用户真的设了目标时长时才算；targetDuration<=0 视为没设 */
+        Double dev = (targetDuration != null && targetDuration > 0)
+                ? round2(est / targetDuration - 1.0) : null;
+        return new Dtos.DurationEstimateResp(targetEp.getId(), lines, chars, shotCount,
+                round1(speech), round1(est), round1(min), round1(max),
+                round2(charsPerSec), targetDuration, dev);
+    }
+
+    /** [v273] 保留 1 位小数（秒），前端直接显示 */
+    private static double round1(double v) {
+        return Math.round(v * 10) / 10.0;
+    }
+
+    /** [v273] 保留 2 位小数（字/秒、偏差比率） */
+    private static double round2(double v) {
+        return Math.round(v * 100) / 100.0;
+    }
+
     /** [v149] 统计台词里**会被读出来的字数**：剔除角色名前缀（「孙老板：」）与（旁白）标记，只数正文。 */
     private static int countSpokenChars(String dialogue) {
         if (dialogue == null || dialogue.isBlank()) {

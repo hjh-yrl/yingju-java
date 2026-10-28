@@ -52,6 +52,23 @@ public class ShotGenController {
         return shotGenService.generate(user(), req);
     }
 
+    /**
+     * [v273] 分镜生成前的时长估算（打开生成弹窗时调一次）。
+     *
+     * <p>纯算术：不调模型、不扣积分、不落库，随便调。
+     * <p>要 project_id 是为了做归属校验（别人的项目不该能算出内容量）；
+     * 参数全部可选，缺省按 1.25x 语速 / 15 秒分镜算，与前端表单默认值一致。
+     */
+    @GetMapping("/shots/duration-estimate")
+    public Dtos.DurationEstimateResp durationEstimate(@RequestParam("project_id") String projectId,
+                                                      @RequestParam(value = "episode_id", required = false) String episodeId,
+                                                      @RequestParam(value = "dialogue_speed", required = false) Double dialogueSpeed,
+                                                      @RequestParam(value = "shot_avg", required = false) Double shotAvgDuration,
+                                                      @RequestParam(value = "target_duration", required = false) Double targetDuration) {
+        projectService.requireOwned(projectId, user());
+        return shotGenService.estimateDuration(projectId, episodeId, dialogueSpeed, shotAvgDuration, targetDuration);
+    }
+
     @PostMapping("/shots/{id}/generate-video")
     public Dtos.ShotVideoSubmitResp generateVideo(@PathVariable("id") String id,
                                                   @RequestBody Dtos.ShotVideoGenReq req) {

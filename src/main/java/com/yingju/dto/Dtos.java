@@ -821,6 +821,30 @@ public final class Dtos {
                                List<ShotDto> shots) {
     }
 
+    /**
+     * [v273] 分镜生成前的**时长估算**（纯算术：不调模型、不扣积分、不落库）。
+     * <p>解决的是「剧本内容量」和「剧集设定时长」对不上却没人知道的问题：
+     * 实测一集 66 句对白按 1.25x 语速读完要 240 秒，而剧集时长设的是 60 秒。
+     * 这两个数不可能同时成立，但用户只在成片做出来之后才发现。
+     *
+     * @param episodeId        实际参与估算的剧集（前端没传时后端取第一集，这里回传让前端知道算的是哪集）
+     * @param dialogueLines    对白/旁白**句数**（纯动作行不计）
+     * @param dialogueChars    会被读出来的**有效字数**（已剔除「角色：」前缀与（旁白）标记）
+     * @param shotCount        按「每分镜承载 shotAvg 秒台词、每幕保底 1 个」算出的分镜数
+     * @param speechSeconds    纯读台词所需秒数
+     * @param estimatedSeconds 台词 + 动作留白 = 估算成片时长（区间中值）
+     * @param minSeconds       下界（每分镜 0.5 秒留白）
+     * @param maxSeconds       上界（每分镜 1 秒留白）
+     * @param charsPerSecond   实际采用的语速（字/秒）
+     * @param targetDuration   用户当前设定的剧集时长；没传则 null
+     * @param deviationRatio   estimatedSeconds / targetDuration - 1；没传 target 则 null
+     */
+    public record DurationEstimateResp(String episodeId, Integer dialogueLines, Integer dialogueChars,
+                                       Integer shotCount, Double speechSeconds, Double estimatedSeconds,
+                                       Double minSeconds, Double maxSeconds, Double charsPerSecond,
+                                       Double targetDuration, Double deviationRatio) {
+    }
+
     /** [v56b] imageUrls=多资产参考图（≥2 张走网关 images[]）；imageUrl 保留兼容旧调用
         [v113] prompt=前端提示词框完整内容（原样提交，后端优先使用不再自行拼接漏内容） */
     public record ShotVideoGenReq(String aspectRatio, String resolution, String model,
