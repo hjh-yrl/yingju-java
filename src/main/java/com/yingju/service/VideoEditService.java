@@ -1,6 +1,7 @@
 package com.yingju.service;
 
 import com.yingju.common.ApiException;
+import com.yingju.common.MediaFetch;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -47,10 +48,33 @@ public class VideoEditService {
     /** 裁剪结果：mp4 字节 + 实际时长 */
     public record Trim(byte[] mp4, double duration) {}
 
-    /** 仅取时长（秒）；失败按 0 返回，由调用方决定是否报错 */
+    /**
+     * 仅取时长（秒）。
+     *
+     * <p>[v270] <b>先下载再探测</b>：ffmpeg/ffprobe 直接吃 http URL 会被云端 MinIO 返 403
+     * （同一条 URL curl/JDK HttpClient 下载正常），表现为「点击裁剪按钮左下角提示探测视频时长失败」。
+     * 统一走 {@link MediaFetch} 下到本地，再探本地文件。
+     */
     public double probeDurationSec(String url) {
+        java.nio.file.Path tmpDir = null;
+        try {
+            tmpDir = Files.createTempDirectory("yingju-probe-");
+            File src = MediaFetch.fetchToLocal(url, tmpDir, "src" + MediaFetch.safeExt(url), "时长探测");
+            return probeDurationSec(src);
+        } catch (ApiException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("[v270] 探测视频时长失败 url={}: {}", url, e.getMessage());
+            throw new ApiException(500, "探测视频时长失败：" + e.getMessage());
+        } finally {
+            deleteQuietly(tmpDir);
+        }
+    }
+
+    /** 探**已下载到本地**的视频时长；失败按 0 返回，由调用方决定是否报错 */
+    private double probeDurationSec(File src) {
         String out = runCapture(List.of(ffprobeBin, "-v", "error", "-show_entries", "format=duration",
-                "-of", "default=nw=1:nk=1", url), PROBE_TIMEOUT_SEC, "探测视频时长失败");
+                "-of", "default=nw=1:nk=1", src.getAbsolutePath()), PROBE_TIMEOUT_SEC, "探测视频时长失败");
         for (String line : out.split("\\R")) {
             String t = line.trim();
             if (t.isEmpty()) continue;
@@ -70,16 +94,20 @@ public class VideoEditService {
      */
     public Timeline buildTimeline(String url, int count) {
         int n = Math.max(4, Math.min(SPRITE_MAX_COUNT, count));
-        double dur = probeDurationSec(url);
-        if (dur <= 0.05) {
-            throw ApiException.badRequest("无法读取该视频时长（源文件不可访问或格式不支持）");
-        }
+        java.nio.file.Path tmpDir = null;
         File out = null;
         try {
+            /* [v270] 先下载再抽帧（原因同 probeDurationSec 顶部注释：ffmpeg 吃 URL 会 403） */
+            tmpDir = Files.createTempDirectory("yingju-timeline-");
+            File src = MediaFetch.fetchToLocal(url, tmpDir, "src" + MediaFetch.safeExt(url), "时间轴");
+            double dur = probeDurationSec(src);
+            if (dur <= 0.05) {
+                throw ApiException.badRequest("无法读取该视频时长（源文件不可访问或格式不支持）");
+            }
             out = Files.createTempFile("yingju-sprite-", ".png").toFile();
             String vf = String.format(Locale.ROOT,
                     "fps=%.6f,scale=-2:%d,tile=%dx1", n / dur, SPRITE_TILE_H, n);
-            List<String> cmd = new ArrayList<>(List.of(ffmpegBin, "-y", "-i", url,
+            List<String> cmd = new ArrayList<>(List.of(ffmpegBin, "-y", "-i", src.getAbsolutePath(),
                     "-vf", vf, "-frames:v", "1", "-update", "1", out.getAbsolutePath()));
             runCapture(cmd, SPRITE_TIMEOUT_SEC, "生成时间轴缩略图失败");
             byte[] png = Files.readAllBytes(out.toPath());
@@ -88,11 +116,12 @@ public class VideoEditService {
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
-            log.warn("[v222] 时间轴构建失败 url={}: {}", url, e.getMessage());
+            log.warn("[v270] 时间轴构建失败 url={}: {}", url, e.getMessage());
             throw new ApiException(500, "时间轴构建失败");
         } finally {
             if (out != null && out.exists()) //noinspection ResultOfMethodCallIgnored
                 out.delete();
+            deleteQuietly(tmpDir);
         }
     }
 
@@ -101,21 +130,25 @@ public class VideoEditService {
      * 边界策略：end 越过源时长时**收敛到源时长**（不然该段输出 0 帧、上层拿到空文件）。
      */
     public Trim trim(String url, double start, double end) {
-        double dur = probeDurationSec(url);
-        if (dur <= 0.05) {
-            throw ApiException.badRequest("无法读取该视频时长（源文件不可访问或格式不支持）");
-        }
-        double s = Math.max(0, start);
-        double e = Math.min(dur, end);
-        if (s >= dur - 0.05) throw ApiException.badRequest("裁剪起点超出视频时长");
-        if (e - s < 0.5) throw ApiException.badRequest("裁剪区间太短（不足 0.5 秒）");
-
+        java.nio.file.Path tmpDir = null;
         File out = null;
         try {
+            /* [v270] 先下载再裁剪（原因同 probeDurationSec 顶部注释：ffmpeg 吃 URL 会 403） */
+            tmpDir = Files.createTempDirectory("yingju-trim-");
+            File src = MediaFetch.fetchToLocal(url, tmpDir, "src" + MediaFetch.safeExt(url), "裁剪");
+            double dur = probeDurationSec(src);
+            if (dur <= 0.05) {
+                throw ApiException.badRequest("无法读取该视频时长（源文件不可访问或格式不支持）");
+            }
+            double s = Math.max(0, start);
+            double e = Math.min(dur, end);
+            if (s >= dur - 0.05) throw ApiException.badRequest("裁剪起点超出视频时长");
+            if (e - s < 0.5) throw ApiException.badRequest("裁剪区间太短（不足 0.5 秒）");
+
             out = Files.createTempFile("yingju-trim-", ".mp4").toFile();
             List<String> cmd = new ArrayList<>(List.of(ffmpegBin, "-y",
                     "-ss", String.format(Locale.ROOT, "%.3f", s),
-                    "-i", url,
+                    "-i", src.getAbsolutePath(),
                     "-t", String.format(Locale.ROOT, "%.3f", e - s),
                     /* 重编码：保证切点精确到帧（-c copy 只能切关键帧，误差可达数秒） */
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
@@ -129,11 +162,28 @@ public class VideoEditService {
         } catch (ApiException ex) {
             throw ex;
         } catch (Exception ex) {
-            log.warn("[v222] 裁剪失败 url={} [{}~{}]: {}", url, s, e, ex.getMessage());
+            log.warn("[v270] 裁剪失败 url={} [{}~{}]: {}", url, start, end, ex.getMessage());
             throw new ApiException(500, "裁剪视频失败");
         } finally {
             if (out != null && out.exists()) //noinspection ResultOfMethodCallIgnored
                 out.delete();
+            deleteQuietly(tmpDir);
+        }
+    }
+
+    /** 递归删掉「下载到本地的源文件」临时目录，失败不影响主流程 */
+    private void deleteQuietly(java.nio.file.Path dir) {
+        if (dir == null) return;
+        try (var walk = Files.walk(dir)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (Exception ignore) {
+                    /* 清理失败不影响主流程 */
+                }
+            });
+        } catch (Exception ignore) {
+            /* 清理失败不影响主流程 */
         }
     }
 

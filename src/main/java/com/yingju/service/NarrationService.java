@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yingju.common.ApiException;
 import com.yingju.dto.Dtos;
 import com.yingju.entity.ApiCallLog;
@@ -1054,6 +1055,282 @@ public class NarrationService {
         return new CommitResult(pid, shotNo, fragments.size());
     }
 
+    /* ==================== [v266] 跳舞复刻落库 ==================== */
+
+    /** 参考视频单段上限：与 {@code ReplicaMediaService.MAX_REF_SEC} 同一个口径（官方 [2,15]s） */
+    private static final int DANCE_MAX_SEC = 15;
+
+    /** 跳舞复刻分镜的**内置**提示词（标准档）：不写死动作，交给参考视频锁动作、参考图锁长相。
+     *  [v268] 两条硬改：
+     *   ① 用 {@code @Image1} 引用参考图 —— 用户原话「没有使用 @ 符号引用参考图片」。
+     *      原来只写「参考图中人物」，模型不知道是哪张图（这套 @ImageN 口径与制作页、
+     *      参考图下发下标三者同源，见 {@link #rewritePicTags} 的注释）；
+     *   ② 抽出可被后台模板替换的默认值（模板节点 {@code replica_prompt_standard}）。 */
+    private static final String DANCE_PROMPT_STANDARD =
+            "严格保持 @Image{refIndex} 中人物的长相、发型与服装，完整复刻参考视频里的舞蹈动作、镜头运动与节奏，不要改变背景与画幅。";
+
+    /** 跳舞复刻分镜的内置提示词（增强档）：在标准档的约束上把「怎么保持、怎么复刻」写死，压缩自由发挥空间。 */
+    private static final String DANCE_PROMPT_ENHANCE =
+            "严格保持 @Image{refIndex} 中人物的长相、发型与服装（五官、发型、服装款式与配饰逐帧一致，不得替换或简化），"
+                    + "完整复刻参考视频里的舞蹈动作、镜头运动与节奏（动作幅度、发力顺序、卡点与运镜速度逐拍对齐，"
+                    + "不得自由发挥、不得增删动作），不要改变背景与画幅。";
+
+    /** 复刻档位：标准 / 增强（与前端 `dance-mode-standard|enhance` 一一对应） */
+    static final String REPLICA_MODE_STANDARD = "standard";
+    static final String REPLICA_MODE_ENHANCE = "enhance";
+
+    /**
+     * [v268] 按档位取复刻提示词：**后台模板优先，取不到回退内置文案**。
+     *
+     * <p>为什么两档走两个独立节点码而不是一个节点加占位符分支：{@code applyOrDefault} 的语义是
+     * 「库里有启用模板就整体替换内置文案」，共用一个节点的话后台改「标准」会把「增强」一起改掉，
+     * 两档就没区别了。
+     *
+     * @param replicaMode standard / enhance（其它值一律按增强处理）
+     * @param refIndex    人物图在最终参考图顺序里的位置（1-based）= 提示词里的 {@code @ImageN}
+     */
+    private String replicaPrompt(String replicaMode, int refIndex) {
+        boolean enhance = !REPLICA_MODE_STANDARD.equalsIgnoreCase(nz(replicaMode));
+        Map<String, String> vars = new LinkedHashMap<>();
+        vars.put("refIndex", String.valueOf(refIndex));
+        return templates.applyOrDefault(
+                enhance ? PromptTemplateService.NODE_REPLICA_PROMPT_ENHANCE
+                        : PromptTemplateService.NODE_REPLICA_PROMPT_STANDARD,
+                enhance ? DANCE_PROMPT_ENHANCE : DANCE_PROMPT_STANDARD,
+                vars);
+    }
+
+    /**
+     * [v266] 跳舞复刻落库：素材经「识别资产」确认后，一次性建出
+     * 「项目 + 1 集 + 1 幕 + 1 分镜」，并把人物图落成资产。
+     *
+     * <p><b>为什么放在 NarrationService 而不是新建 DanceService</b>：
+     * 落资产要用的「人物三级树」逻辑（{@link #landAssets} / {@link #insertAsset}）和项目骨架
+     * 全在这里，且依赖 6 个 mapper + 风格服务 + 火山镜像。新起一个 service 只能二选一：
+     * 把这堆私有逻辑复制一份（最危险，连线规则一改就偏），或者把半个 service 改成 public（更乱）。
+     * 所以复用一个入口，把差异（没有提示词阶段、要挂参考视频）在方法内部消化。
+     *
+     * <p><b>幂等</b>：没有任务表可当闸门，改用「同一段参考视频刚建过就返回那条」——
+     * 以 {@code shots.ref_video_urls} 里的 URL 为准，2 分钟窗口内命中即视为重复提交。
+     * 为什么不用「入口加锁」：那是进程级闸门，多实例/重启即失效（见项目内的并发教训）。
+     */
+    @Transactional
+    public Dtos.DanceCommitResp commitDance(LoginUser user, Dtos.DanceCommitReq req) {
+        if (req == null) {
+            throw ApiException.badRequest("缺少请求参数");
+        }
+        String videoUrl = nz(req.referenceVideoUrl()).trim();
+        String charUrl = nz(req.characterImageUrl()).trim();
+        if (!isHttpUrl(videoUrl)) {
+            throw ApiException.badRequest("参考视频地址无效，请重新上传");
+        }
+        if (!isHttpUrl(charUrl)) {
+            throw ApiException.badRequest("人物图地址无效，请重新上传");
+        }
+        String name = nz(req.projectName()).trim();
+        if (name.isEmpty()) {
+            throw ApiException.badRequest("项目名称不能为空");
+        }
+
+        /* [v269] 三份视频身份必须分开，别让任何一份顶替另一份：
+             · videoUrl   = 用户上传的原始舞蹈视频（有声）→ ref_video_url(s)：UI 回放、2 分钟幂等键、音轨来源；
+             · depthUrl   = 浏览器内生成的深度图视频（webm、天生无声）→ 实际下发给模型的那一份；
+             · audioSourceUrl（落 gp）= videoUrl，生成完成回合成音轨时从这里取。
+           深度动捕是可选增强：没跑 / 跑失败 / 地址非法一律回落原始视频，绝不因此拦住建项目。 */
+        String depthUrl = nz(req.depthVideoUrl()).trim();
+        boolean depthUsed = isHttpUrl(depthUrl);
+        if (!depthUsed) {
+            depthUrl = videoUrl;
+        }
+
+        /* ---- 幂等闸门：同一段参考视频 2 分钟内已建过项目 → 直接返回 ---- */
+        Date cutoff = new Date(System.currentTimeMillis() - 2 * 60 * 1000L);
+        Shot existing = shotMapper.selectOne(new LambdaQueryWrapper<Shot>()
+                .eq(Shot::getUserId, user.id())
+                .like(Shot::getRefVideoUrls, videoUrl)
+                .ge(Shot::getCreatedAt, cutoff)
+                .orderByDesc(Shot::getCreatedAt)
+                .last("limit 1"));
+        if (existing != null) {
+            log.info("[v266] 跳舞复刻命中幂等：参考视频刚建过项目 shot={} project={}", existing.getId(), existing.getProjectId());
+            return new Dtos.DanceCommitResp(existing.getProjectId(), existing.getId(), true);
+        }
+
+        int episodes = 1;
+        String ratio = RATIOS.contains(nz(req.aspectRatio()).trim()) ? req.aspectRatio().trim() : "9:16";
+        String resolution = RESOLUTIONS.contains(nz(req.videoResolution()).trim().toUpperCase())
+                ? req.videoResolution().trim().toUpperCase() : "720P";
+
+        Date now = new Date();
+        String pid = Secure.uuid();
+
+        Project p = new Project();
+        p.setId(pid);
+        p.setName(slice(name, 60));
+        p.setLogline("");
+        p.setLoglineOriginal("");
+        p.setBackground("");
+        p.setBackgroundOriginal("");
+        p.setType("短剧");
+        p.setStatus("draft");
+        /* 跳舞复刻没有剧本 → 导航第一站直接落在分镜 */
+        p.setCurrentNode("storyboard");
+        p.setTotalEpisodes(episodes);
+        p.setAspectRatio(ratio);
+        p.setVideoResolution(resolution);
+        p.setNeedScript(false);
+        p.setTenantId(user.tenantId());
+        p.setOwnerId(user.id());
+        p.setExportProgress(0);
+        p.setCreatedAt(now);
+        p.setUpdatedAt(now);
+        projectMapper.insert(p);
+
+        Episode ep = new Episode();
+        ep.setId(Secure.uuid());
+        ep.setProjectId(pid);
+        ep.setEpisodeNo(1);
+        ep.setTitle("第1集");
+        ep.setLogline("");
+        ep.setCoreConflict("");
+        ep.setPositioning("");
+        ep.setCreatedAt(now);
+        ep.setUpdatedAt(now);
+        episodeMapper.insert(ep);
+
+        Scene scene = new Scene();
+        scene.setId(Secure.uuid());
+        scene.setEpisodeId(ep.getId());
+        scene.setSceneNo(1);
+        scene.setTitle("跳舞场景");
+        scene.setPlace("");
+        scene.setDayNight("day");
+        scene.setIndoorOutdoor("indoor");
+        scene.setSummary("");
+        /* 🔴 characters/props/dialogues 是 JSON 列，写空串会被 MySQL 判非法 JSON 整事务回滚（v237 实测） */
+        scene.setCharacters("[]");
+        scene.setProps("[]");
+        scene.setDialogues("[]");
+        scene.setContent("");
+        scene.setEndState("");
+        scene.setShootNotes("");
+        scene.setCreatedAt(now);
+        scene.setUpdatedAt(now);
+        sceneMapper.insert(scene);
+
+        /* 人物图落资产（三级树 + 自动批准）——用户要求「先识别资产」，识别结果必须进资产库，
+           否则制作界面靠 assets 反查类目会分错组（见 landAssets 注释） */
+        String charName = nz(req.characterName()).trim();
+        if (charName.isEmpty()) {
+            charName = "主角";
+        }
+        String charAge = normAge(nz(req.characterAge()), "character");
+        if (charAge.isEmpty()) {
+            charAge = DEFAULT_AGE_NAME;
+        }
+        LandResult land = landAssets(user, pid,
+                List.of(new Dtos.NarrationRefKind(1, "character", charName, charAge)),
+                List.of(charUrl), "dance=" + pid);
+        String refJson = land.orderedRefs().isEmpty() ? writeJson(List.of(charUrl)) : writeJson(land.orderedRefs());
+
+        /* [v268] 提示词档位 + 保留音乐 —— 两者都在**建项目时**定死并落到分镜上，
+           生成阶段只认分镜自己的值（前端那一步不再二次决定，避免两处口径漂移）。
+           · 档位 → 取后台模板（replica_prompt_standard / _enhance），回退内置文案；
+           · refIndex → 人物图在**最终参考图顺序**里的位置，即提示词里的 @ImageN。
+             必须用 land.orderedRefs()（场地→人物→道具 排序后的结果）而不是上传序号，
+             否则 @ImageN 会和实际下发的 images[] 下标错位（v241 铁律）。 */
+        String replicaMode = REPLICA_MODE_STANDARD.equalsIgnoreCase(nz(req.replicaMode()))
+                ? REPLICA_MODE_STANDARD : REPLICA_MODE_ENHANCE;
+        boolean keepAudio = req.keepAudio() == null || req.keepAudio();
+        int refIndex = 1;
+        List<String> orderedRefs = land.orderedRefs();
+        for (int i = 0; i < orderedRefs.size(); i++) {
+            if (charUrl.equals(orderedRefs.get(i))) {
+                refIndex = i + 1;
+                break;
+            }
+        }
+        String replicaPromptText = replicaPrompt(replicaMode, refIndex);
+        log.info("[v268] 跳舞复刻提示词档位={} refIndex={} keepAudio={} 提示词={}", replicaMode, refIndex, keepAudio, replicaPromptText);
+
+        /* 时长：参考视频真实时长（前端量过），收敛到官方 [3,15]；
+           上游只接受 2~15，太短没意义、太长会被 ReplicaMediaService 裁 */
+        double srcSec = req.durationSec() == null ? 0 : req.durationSec();
+        int durSec = srcSec > 0 ? (int) Math.round(srcSec) : DANCE_MAX_SEC;
+        durSec = Math.min(DANCE_MAX_SEC, Math.max(3, durSec));
+
+        Shot s = new Shot();
+        s.setId(Secure.uuid());
+        s.setProjectId(pid);
+        s.setSceneId(scene.getId());
+        s.setUserId(user.id());
+        s.setSceneNo("1");
+        s.setShotNo(1);
+        s.setTitle("跳舞复刻");
+        s.setShotSize("全景");
+        s.setCameraMovement(DirectorDict.normMovement(""));
+        s.setVisualDescription(replicaPromptText);
+        s.setMotionDescription("");
+        s.setCameraMovementDescription("");
+        s.setCharacterAction("");
+        s.setOriginalDialogue("");
+        s.setDialogue("");
+        s.setNarration("");
+        s.setSubtitleText("");
+        s.setPromptImage("");
+        s.setPromptVideo(replicaPromptText);
+        s.setTtsVoice("青年女声");
+        s.setTtsSpeed(BigDecimal.valueOf(1.0));
+        s.setDurationSec(BigDecimal.valueOf(durSec));
+        s.setStartCharacterState("");
+        s.setEndCharacterState("");
+        s.setStatus("pending");
+        s.setVideoStatus("pending");
+        s.setVoiceStatus("pending");
+        s.setVideoProgress(0);
+        s.setImageUrl("");
+        s.setVideoUrl("");
+        /* 参考视频两列都写：ref_video_url 是旧单值列（保留兼容），
+           ref_video_urls 是 v221 起的 JSON 数组列（refVideoUrlsOf 优先读它） */
+        s.setRefVideoUrl(videoUrl);
+        s.setRefVideoUrls(writeJson(List.of(videoUrl)));
+        s.setFirstFrameUrl("");
+        s.setLastFrameUrl("");
+        s.setRefImages(refJson);
+        s.setLinkedAssets("[]");
+        s.setAssetMap("{}");
+        /* 🔴 直接写 mode=video_replica：制作页据此按复刻下单（isReplicaMode 读 parameters.mode）。
+           不写的话用户在制作页点生成就是普通参考生视频，参考视频不会去原声也不会走复刻口径。
+           [v268] 再补三项（都只在这里定，生成阶段不重新决定）：
+             · replicaMode    —— 提示词档位，供后台/回溯看清这条片子走的是哪一档；
+             · keepAudio      —— 生成完成后要不要把音轨合成回去（用户「保留音乐」开关）；
+             · audioSourceUrl —— **音轨的来源视频 = 原始舞蹈视频**（唯一有声的那份）。
+           [v269] 再加第 4 项：
+             · depthVideoUrl  —— **实际下发给模型**的参考视频（深度动捕产物）。
+           为什么下发源与音轨源必须拆成两个字段：深度图视频是在浏览器里把原片算成深度图生成的
+           （WebCodecs → webm，天生没有音轨）。若沿用「下发谁就抽谁的音轨」，抽音轨会恒返回空、
+           「保留音乐」静默失效 —— 用户听到的就是一条没声音的片子，还查不出原因。
+           所以：下发用 depthVideoUrl，音轨只认同一个 audioSourceUrl。 */
+        ObjectNode danceGp = OM.createObjectNode();
+        danceGp.put("mode", "video_replica");
+        danceGp.put("replicaMode", replicaMode);
+        danceGp.put("keepAudio", keepAudio);
+        danceGp.put("audioSourceUrl", keepAudio ? videoUrl : "");
+        danceGp.put("depthVideoUrl", depthUrl);
+        s.setGenerationParams(danceGp.toString());
+        s.setCreatedAt(now);
+        s.setUpdatedAt(now);
+        shotMapper.insert(s);
+
+        log.info("[v266] 跳舞复刻落库完成 project={} shot={} 人物={}/{}({}) 参考视频={}s 资产行={} "
+                        + "下发源={} 音轨源={} 档位={} 保留音乐={}",
+                pid, s.getId(), charName, charAge, charUrl, durSec, land.assetCount(),
+                depthUsed ? "深度动捕" : "原始视频(未动捕/回落)", keepAudio ? "原始视频" : "无",
+                replicaMode, keepAudio);
+        mirrorLooksAfterCommit(land.lookIds());
+        return new Dtos.DanceCommitResp(pid, s.getId(), false);
+    }
+
     /* ==================== [v241] 参考图 → 资产库 ==================== */
 
     /** 资产库只有三类 kind（前端 AssetKind = 场地/人物/道具，全站分组都按这个顺序） */
@@ -1099,13 +1376,27 @@ public class NarrationService {
      * 但**必须等事务提交之后**再提交任务 —— 见 {@link #mirrorLooksAfterCommit}。
      */
     private LandResult landAssets(LoginUser user, String projectId, NarrationTask t, List<String> refs) {
+        return landAssets(user, projectId, readRefKinds(t.getRefKinds()), refs, "task=" + t.getId());
+    }
+
+    /**
+     * [v266] 落资产的可复用版本：不再依赖 {@code NarrationTask}，只要「分类结果 + 图 URL」。
+     *
+     * <p>为什么抽这一层：跳舞复刻（{@link #commitDance}）也要把人物图落成资产，
+     * 但它没有 narration 任务、也没有提示词。把这棵「人物三级树」的逻辑复制一份
+     * 是最容易出偏差的做法（见 {@link #insertAsset} 注释里那一堆连线规则），所以改为参数化复用。
+     *
+     * @param tag 日志用的来源标识（如 {@code task=xxx} / {@code dance=projectId}）
+     */
+    private LandResult landAssets(LoginUser user, String projectId, List<Dtos.NarrationRefKind> kindsRaw,
+                                  List<String> refs, String tag) {
         if (refs == null || refs.isEmpty()) {
             return new LandResult(List.of(), Map.of(), 0, List.of());
         }
         /* 用户确认过的分类（index 是上传序号，1-based）。没走分类/旧任务 → 全 unknown → 全落道具，
            宁可名字丑一点也不能让图掉在资产库外面（掉出去 = 制作界面编号必错） */
         Map<Integer, Dtos.NarrationRefKind> byIndex = new HashMap<>();
-        for (Dtos.NarrationRefKind k : readRefKinds(t.getRefKinds())) {
+        for (Dtos.NarrationRefKind k : kindsRaw) {
             if (k != null && k.index() != null) {
                 byIndex.put(k.index(), k);
             }
@@ -1161,8 +1452,8 @@ public class NarrationService {
             map.put(ordered.get(i).uploadNo(), i + 1);
         }
         List<String> urls = ordered.stream().map(LandItem::url).toList();
-        log.info("[v241] 参考图落资产 task={} project={} 张数={} 行数={} 顺序={} 映射(图片N→ImageM)={} [v243] 待镜像造型={}",
-                t.getId(), projectId, items.size(), inserted,
+        log.info("[v241] 参考图落资产 {} project={} 张数={} 行数={} 顺序={} 映射(图片N→ImageM)={} [v243] 待镜像造型={}",
+                tag, projectId, items.size(), inserted,
                 ordered.stream().map(it -> it.uploadNo() + "=" + it.kind()).toList(), map, lookIds);
         return new LandResult(urls, map, inserted, lookIds);
     }

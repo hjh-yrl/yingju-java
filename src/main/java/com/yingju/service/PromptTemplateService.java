@@ -81,6 +81,15 @@ public class PromptTemplateService {
     /** 造型反推：鞋子单品图 */
     public static final String NODE_ASSET_REVERSE_SHOES = "asset_reverse_shoes";
 
+    /* [v268] 跳舞复刻：两个档位各一个**独立**节点码。
+       为什么不共用一个节点再靠占位符切分支：`applyOrDefault` 的语义是「库里有启用模板就整体替换内置文案」，
+       共用一个节点 = 用户在后台改「标准」会连「增强」一起改掉，两个档位就没区别了（v192 铁律：
+       同一阶段 N 种语义必须 N 个独立节点码）。与口播 `narration_prompt_15/30` 同一口径。 */
+    /** 跳舞复刻：标准模式提示词 */
+    public static final String NODE_REPLICA_PROMPT_STANDARD = "replica_prompt_standard";
+    /** 跳舞复刻：增强模式提示词 */
+    public static final String NODE_REPLICA_PROMPT_ENHANCE = "replica_prompt_enhance";
+
     /* ================= admin CRUD ================= */
 
     /** 列表：全部节点（可按 node / purpose 过滤），按 node + sort_no 排序 */

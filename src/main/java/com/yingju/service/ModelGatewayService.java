@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+/* [v269] 参考视频格式闸：把「上游只认 mp4/mov」这条约束在本地就报成人话 */
+import com.yingju.common.ApiException;
 import com.yingju.entity.ModelCatalog;
 import com.yingju.entity.ModelChannel;
 import com.yingju.entity.ModelProvider;
@@ -2067,6 +2069,17 @@ public class ModelGatewayService {
                     if (vu == null || vu.isBlank() || addedVideos >= 3) {
                         continue;
                     }
+                    /* [v269-修] 🔴 根上拦一道格式闸：官方只接受 mp4 / mov。
+                       为什么要在这里拦：深度动捕产物是浏览器用 WebCodecs 编的 **webm(VP8)**，
+                       一旦上游拿到的是它，Ark 只会回
+                       `400 content[2] ... the parameter video format specified in the request is not valid`——
+                       用户完全看不懂，而真实原因是「没转成 mp4 就发出去了」（2026-10-27 已实际发生）。
+                       ShotGenService 现在保证先转 mp4，这里是最后一道防线：宁可本地报一句人话，
+                       也不要把不支持的格式发给上游白烧一次调用。 */
+                    if (!isArkVideoFormat(vu)) {
+                        throw ApiException.badRequest("参考视频格式不支持（" + videoExtOf(vu)
+                                + "）：火山 Ark 只接受 mp4 / mov，请先把参考视频转成 mp4 再生成");
+                    }
                     content.add(Map.of("type", "video_url", "role", "reference_video",
                             "video_url", Map.of("url", vu.trim())));
                     injectedVideoUrls.add(vu.trim());
@@ -2101,8 +2114,7 @@ public class ModelGatewayService {
                     log.info("[v218] Ark 报文已注入音色参考 {} 段", added);
                 }
             }
-            body.put("content", content);
-            /* size（720p/480p）→ Ark 小写 resolution */
+            body.put("content", content);            /* size（720p/480p）→ Ark 小写 resolution */
             String sz = String.valueOf(payload.getOrDefault("size", "720p")).toLowerCase();
             if (sz.contains("1080")) body.put("resolution", "1080p");
             else if (sz.contains("540")) body.put("resolution", "480p");
@@ -2233,6 +2245,25 @@ public class ModelGatewayService {
             return new GenHttp(false, null, reason, null, null, isTimeout ? "TIMEOUT" : null, null,
                     (int) elapsed);
         }
+    }
+
+    /** [v269] 参考视频后缀是否被火山 Ark 接受（mp4 / mov）。无扩展名的签名直链放行，交给上游判。 */
+    private static boolean isArkVideoFormat(String url) {
+        String ext = videoExtOf(url);
+        return ext.isEmpty() || ".mp4".equals(ext) || ".mov".equals(ext);
+    }
+
+    /** [v269] 取 URL 后缀（小写，已去掉 `?` 参数）；取不到返回空串。 */
+    private static String videoExtOf(String url) {
+        String p = url == null ? "" : url.trim();
+        int q = p.indexOf('?');
+        if (q >= 0) {
+            p = p.substring(0, q);
+        }
+        int slash = p.lastIndexOf('/');
+        String name = slash >= 0 ? p.substring(slash + 1) : p;
+        int dot = name.lastIndexOf('.');
+        return dot < 0 ? "" : name.substring(dot).toLowerCase(java.util.Locale.ROOT);
     }
 
     private static String firstText(JsonNode root, String... fields) {

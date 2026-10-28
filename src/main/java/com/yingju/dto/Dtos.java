@@ -1457,4 +1457,43 @@ public final class Dtos {
     /** 落库响应：新建项目 id + 实际创建的分镜数。 */
     public record NarrationCommitResp(String projectId, Integer shotCount, Integer fragmentCount) {
     }
+
+    /* ==================== [v266] 跳舞复刻 ==================== */
+
+    /**
+     * 跳舞复刻落库：素材已经过「识别资产」确认，这里一次性建出
+     * 「项目 + 1 集 + 1 幕 + 1 分镜」，分镜上挂**人物参考图**与**参考视频**。
+     *
+     * <p>与口播的区别（也是不复用 {@code NarrationCommitReq} 的原因）：
+     * <ul>
+     *   <li>没有剧本/提示词阶段 —— 不解析片段，恒定 1 个分镜；</li>
+     *   <li>多一个**参考视频**要落到 {@code shots.ref_video_url(s)}；</li>
+     *   <li>分镜的 {@code generation_params} 直接写 {@code mode=video_replica}，
+     *       制作页据此按复刻下单（见 {@code ShotGenService.isReplicaMode}）。</li>
+     * </ul>
+     *
+     * @param characterImageUrl 人物图公网 URL（识别资产确认后那一张）
+     * @param characterName     人物名（识别结果，用户可改；空则按「主角」兜底）
+     * @param characterAge      年龄段中文名（空则按「青年」兜底，落三级树要用）
+     * @param referenceVideoUrl 参考视频公网 URL（原始舞蹈视频，不是深度视频）
+     * @param durationSec       参考视频真实时长（前端量过）；用于落分镜时长，上限 15
+     */
+    /** @param replicaMode [v268] 复刻档位 standard / enhance（决定用哪套提示词模板，缺省=enhance）
+     *  @param keepAudio   [v268] 保留参考视频里的音乐和节奏：生成完成后把音轨合成回成片（缺省=保留）
+     *  @param depthVideoUrl [v269] **深度动捕产物**（浏览器内把原视频转成的深度图视频，webm/无声）——
+     *         它才是实际下发给模型的参考视频；空 / 非法时回落 {@code referenceVideoUrl}。
+     *         为什么要单独一个字段：深度视频由浏览器现场生成、每次都是新文件，
+     *         不能拿它当 {@code ref_video_url}（会破坏 UI 回放与 2 分钟幂等键），
+     *         也不能拿它当音轨来源（它天生没有音轨）—— 三者的身份必须分开。 */
+    public record DanceCommitReq(String characterImageUrl, String characterName, String characterAge,
+                                 String referenceVideoUrl, Double durationSec,
+                                 String projectName, String aspectRatio, String videoResolution,
+                                 String replicaMode, Boolean keepAudio, String depthVideoUrl) {
+    }
+
+    /**
+     * @param idempotent true = 命中了「同一段参考视频刚刚建过」的兜底，返回的是已有项目
+     */
+    public record DanceCommitResp(String projectId, String shotId, Boolean idempotent) {
+    }
 }

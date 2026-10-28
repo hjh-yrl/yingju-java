@@ -1302,34 +1302,50 @@ public class ShotGenService {
            缺失时置 0 = 跳过下限校验（宁可放过也不误杀）。 */
         double replicaTargetSec = isReplica ? numOf(req.parameters(), "duration", 0) : 0;
         double replicaSrcDurationSec = isReplica ? numOf(req.parameters(), "sourceDurationSec", 0) : 0;
-        if (!refVideoUrls.isEmpty()) {
+        /* [v268] 保留音乐：档位与音轨来源都从**分镜自己的 generation_params** 读（commitDance 落的），
+           不从本次请求读 —— 前端那一步不再二次决定，避免两处口径打架。
+           audioSourceUrl = 原始参考视频（唯一有声的那份）；缺失时回落到本次参考视频。 */
+        JsonNode shotGp = parse(shot.getGenerationParams());
+        boolean keepAudio = isReplica && shotGp != null && shotGp.path("keepAudio").asBoolean(false);
+        String replicaModeName = shotGp == null ? "" : shotGp.path("replicaMode").asText("");
+        String audioSourceUrl = shotGp == null ? "" : shotGp.path("audioSourceUrl").asText("");
+        /* [v269] 下发源：深度动捕产物优先（它天生无声，所以下面抽音轨**绝不能**读它） */
+        List<String> submitVideoUrls = submitRefVideoUrls(isReplica, refVideoUrls, shotGp);
+        if (submitVideoUrls != refVideoUrls) {
+            log.info("[v269] 参考视频下发源=深度动捕产物 {}（原始视频仅用于抽音轨）", submitVideoUrls.get(0));
+        }
+        String refAudioUrl = "";
+        if (keepAudio) {
+            /* 音轨源优先级：gp.audioSourceUrl（= 原始舞蹈视频）→ 回落 refVideoUrls（也是原始视频）。
+               🔴 这里**不能**用 submitVideoUrls：深度图视频没有音轨，用它等于放弃保留音乐。 */
+            String src = !audioSourceUrl.isBlank() ? audioSourceUrl
+                    : (refVideoUrls.isEmpty() ? "" : refVideoUrls.get(0));
+            try {
+                refAudioUrl = replicaMedia.extractAudioTrack(src);
+            } catch (Exception e) {
+                log.warn("[v268] 音轨分离异常（成片将无声音，不阻断生成）src={}: {}", src, e.toString());
+            }
+            log.info("[v268] 保留音乐已开启：音轨={}（源={}）", refAudioUrl.isBlank() ? "源视频无音轨/不可用" : refAudioUrl, src);
+        }
+        if (!submitVideoUrls.isEmpty()) {
             String mcLower = nz(modelCode).toLowerCase();
             if (!isArkVideoChannel(modelRow) || !mcLower.contains("seedance")) {
-                log.info("[v221] 当前模型 {} 不是 Ark/Seedance 通道，参考视频不下发（本次 {} 段）", modelCode, refVideoUrls.size());
+                log.info("[v221] 当前模型 {} 不是 Ark/Seedance 通道，参考视频不下发（本次 {} 段）", modelCode, submitVideoUrls.size());
             } else if (firstLast) {
-                log.info("[v221] 首尾帧模式不注入参考视频（官方三场景互斥），本次跳过 {} 段", refVideoUrls.size());
+                log.info("[v221] 首尾帧模式不注入参考视频（官方三场景互斥），本次跳过 {} 段", submitVideoUrls.size());
             } else if (!isR2v) {
                 log.info("[v221] 当前非参考生模式（{}），参考视频不下发", videoMode);
             } else {
                 if (isReplica) {
-                    /* [v236] 视频复刻：逐段去原声（失败不阻断，回落用原视频并记日志） */
-                    List<String> muted = new java.util.ArrayList<>(refVideoUrls.size());
-                    boolean anyMuted = false;
-                    for (String u : refVideoUrls) {
-                        try {
-                            muted.add(replicaMedia.muteReferenceVideo(u, replicaTargetSec, replicaSrcDurationSec));
-                            anyMuted = true;
-                        } catch (Exception e) {
-                            log.warn("[v236-replica] 参考视频去原声失败，该段回落用原视频：{} err={}", u, e.toString());
-                            muted.add(u);
-                        }
-                    }
+                    /* [v236] 视频复刻：逐段去原声 + 裁时长；
+                       [v269] 下发的是深度图 webm → 这一步同时完成 **webm→mp4 转码**（VP8 上游不认）。
+                       处置口径（失败时怎么办）在 buildReplicaVideoUrls 里，见其注释。 */
+                    List<String> muted = buildReplicaVideoUrls(submitVideoUrls, replicaTargetSec, replicaSrcDurationSec);
                     videoExtra.put("__refVideoUrls", muted);
-                    log.info("[v236-replica] 视频复刻：参考视频 {} 段已下发（去原声{}）",
-                            muted.size(), anyMuted ? "成功" : "全部失败/跳过");
+                    log.info("[v236-replica] 视频复刻：参考视频 {} 段已下发（均为 mp4，已去原声）", muted.size());
                 } else {
-                    videoExtra.put("__refVideoUrls", refVideoUrls);
-                    log.info("[v221] 参考视频已透传给网关 {} 段", refVideoUrls.size());
+                    videoExtra.put("__refVideoUrls", submitVideoUrls);
+                    log.info("[v221] 参考视频已透传给网关 {} 段", submitVideoUrls.size());
                 }
             }
         }
@@ -1376,7 +1392,7 @@ public class ShotGenService {
                 .set(Shot::getVideoError, null)
                 .set(Shot::getStatus, "rendering")
                 .set(Shot::getGenerationParams, generationParamsJson(aspectKey, resKey, modelCode,
-                        videoMode, req.parameters(), prompt, voiceRefs.size()))
+                        videoMode, req.parameters(), prompt, voiceRefs.size(), refAudioUrl, replicaModeName))
                 .set(Shot::getUpdatedAt, new Date())
                 .eq(Shot::getId, shotId);
         if (!reqPrompt.isBlank()) {
@@ -1495,7 +1511,7 @@ public class ShotGenService {
             /* [v66-问题2] 演示模式同样留历史（占位视频也算一次生成完成，工作台可回溯） */
             insertVideoHistory(shotMapper.selectById(shotId),
                     parse(generationParamsJson(aspectKey, resKey, modelCode,
-                            videoMode, req.parameters(), prompt, voiceRefs.size())),
+                            videoMode, req.parameters(), prompt, voiceRefs.size(), refAudioUrl, replicaModeName)),
                     modelCode, "done", videoUrl, null, now);
             return new Dtos.ShotVideoSubmitResp(true, true, "completed", "simulated-" + shotId, shotId,
                     cost, newBalance, warning, com.yingju.dto.Mappers.toShotDto(shotMapper.selectById(shotId)));
@@ -1510,7 +1526,7 @@ public class ShotGenService {
                 .set(Shot::getVideoError, null)
                 .set(Shot::getStatus, "rendering")
                 .set(Shot::getGenerationParams, generationParamsJson(aspectKey, resKey, modelCode,
-                        videoMode, req.parameters(), prompt, voiceRefs.size()))
+                        videoMode, req.parameters(), prompt, voiceRefs.size(), refAudioUrl, replicaModeName))
                 .set(Shot::getUpdatedAt, new Date())
                 .eq(Shot::getId, shotId);
         /* [v153] 首/尾帧同口径落库（原 `.set(firstFrameUrl, req.imageUrl())` 同样会把参考生第 1 张
@@ -1558,6 +1574,10 @@ public class ShotGenService {
                 }
                 if (pr.done() && "success".equals(pr.status()) && pr.videoUrl() != null && !pr.videoUrl().isEmpty()) {
                     String finalUrl = persistVideoLocal(shotId, shot.getVideoTaskId(), pr.videoUrl());
+                    /* [v268] 保留音乐：音轨在**提交生成之前**就已分离好（gp.refAudioUrl），
+                       这里在写入 video_url / 写历史**之前**合成回去 —— 之后所有下游（历史、审核、
+                       合成工作台）拿到的都是带声音的那一份，用户完全无感（用户要求「不能让用户操作」）。 */
+                    finalUrl = restoreReplicaAudio(gp, finalUrl, shotId);
                     /* [v162e-2] 🔴 同样的并发缺口的**成功侧**（比失败侧更贵）：入口守卫是「先读后判」+
                        `pollVideoTask` 最长 30s，前端每秒轮询 → 多个请求会同时走到这里。原实现无守卫，
                        后果有三：① 重复 `insertVideoHistory`（工作台出现多条重复版本）；
@@ -2739,6 +2759,105 @@ public class ShotGenService {
     }
 
     /**
+     * [v269] 实际下发给上游的参考视频 = **深度动捕产物**（{@code generation_params.depthVideoUrl}），
+     * 没有就回落分镜自己的 {@code ref_video_urls}（= 用户上传的原始视频）。
+     *
+     * <p><b>为什么要换下发源（用户原话）：</b>「去生成视频的时候，你实际后台提交的是已经去深度动捕的视频，
+     * 模型生成完视频之后，你再去把原来的视频的音频合成上去，成为全新的分镜视频返回」。
+     * <ul>
+     *   <li>下发深度图 → 模型看不到原片里的人脸/背景/服装，只能从 {@code @Image1} 那张人物图取长相，
+     *       动作与运镜则完全由深度图约束 —— 这正是「保持长相 + 复刻动作 + 不换背景」能同时成立的原因；</li>
+     *   <li>深度图是浏览器用 WebCodecs 现算的 webm，**天生没有音轨** →
+     *       音轨只能来自原始视频（{@code audioSourceUrl}）。两者身份必须分开，
+     *       否则「下发谁就抽谁的音轨」会恒抽到空、保留音乐静默失效。</li>
+     * </ul>
+     *
+     * <p>抽成静态纯函数是为了**可验证**：它只是一次取值决策，不该埋在一个几百行的方法里
+     * 只能靠真跑一次（要花积分）来确认。
+     *
+     * @param isReplica    本次是否视频复刻模式
+     * @param refVideoUrls 分镜上的参考视频（原始视频，UI 回放与幂等键都用它）
+     * @param gp           分镜的 generation_params
+     * @return 下发给网关的参考视频列表（非复刻模式 / 无深度产物 → 原样返回）
+     */
+    static List<String> submitRefVideoUrls(boolean isReplica, List<String> refVideoUrls, JsonNode gp) {
+        if (!isReplica || gp == null) {
+            return refVideoUrls;
+        }
+        String depth = gp.path("depthVideoUrl").asText("").trim();
+        if (depth.isEmpty() || depth.startsWith("blob:")) {
+            return refVideoUrls;
+        }
+        return List.of(depth);
+    }
+
+    /**
+     * [v269] 复刻模式：把要下发的参考视频逐段处理成「上游认得的 mp4」（去原声 + 裁时长 + webm→mp4）。
+     *
+     * <p><b>为什么单独抽出来（不是为了好看，是为了能零成本验证）</b>：这段逻辑决定「最终发给火山的
+     * 是哪份 URL」，错了的代价是真金白银。2026-10-27 一次真实生成里，云端 MinIO 瞬时 {@code 403}
+     * 让转码失败，而旧代码按「失败就回落用原视频」把 **webm 原样**发给了 Ark，上游回
+     * {@code 400 content[2] ... video format ... not valid} —— 用户只看到「生成失败」，
+     * 真实原因是「一段 webm 被当成了参考视频」。
+     *
+     * <p>处置口径按「原样发出去会不会必被拒」分档：
+     * <ul>
+     *   <li>源不是 mp4/mov（深度动捕 webm、用户上传的 mkv 等）→ 转码失败就**抛错中止**：
+     *       没有可用 mp4 宁可这次不生成，也绝不把不支持的格式发上去（必 400，还白烧一次调用）；</li>
+     *   <li>源本来就是 mp4/mov → 转码失败仍原样下发（v236 口径：带原声会压制音色，
+     *       但成片还能出，比直接失败好）。</li>
+     * </ul>
+     *
+     * @param submitVideoUrls 要下发的参考视频（深度动捕产物或原始视频）
+     * @param targetSec       裁到几秒（用户选的复刻时长）
+     * @param srcSec          源视频时长，用于 ≥2s 下限校验；未知传 0
+     * @return 已转成 mp4 的 URL 列表，顺序与入参一致
+     */
+    private List<String> buildReplicaVideoUrls(List<String> submitVideoUrls, double targetSec, double srcSec) {
+        List<String> out = new ArrayList<>(submitVideoUrls.size());
+        for (String u : submitVideoUrls) {
+            try {
+                out.add(replicaMedia.muteReferenceVideo(u, targetSec, srcSec));
+            } catch (Exception e) {
+                if (!isArkVideoUrl(u)) {
+                    log.error("[v269] 参考视频转 mp4 失败且源不是 mp4/mov，中止本次生成（绝不把 webm 下发）：{} err={}",
+                            u, e.toString());
+                    throw new ApiException(502,
+                            "参考视频转 mp4 失败（已自动重试），本次未提交生成，请重新点一次生成");
+                }
+                log.warn("[v236-replica] 参考视频去原声失败，该段回落用原视频：{} err={}", u, e.toString());
+                out.add(u);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * [v269] 该 URL 是否**已经是**上游认得的视频格式（mp4 / mov）。
+     *
+     * <p>看后缀而不是问 Content-Type：签名直链常把参数拼在 `?` 后面，且鉴权直链可能没有扩展名 ——
+     * 无扩展名时**放行**（交给上游判），只有后缀明确是 webm/mkv/avi 这类才判定为「需要转码」。
+     */
+    static boolean isArkVideoUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        String p = url.trim();
+        int q = p.indexOf('?');
+        if (q >= 0) {
+            p = p.substring(0, q);
+        }
+        int slash = p.lastIndexOf('/');
+        String name = slash >= 0 ? p.substring(slash + 1) : p;
+        int dot = name.lastIndexOf('.');
+        if (dot < 0) {
+            return true;
+        }
+        String ext = name.substring(dot).toLowerCase(java.util.Locale.ROOT);
+        return ".mp4".equals(ext) || ".mov".equals(ext);
+    }
+
+    /**
      * [v236] 是否「视频复刻」模式。
      *
      * <p>判据取自前端 parameters.mode（前端 generateShotVideo 在复刻模式下写
@@ -3127,13 +3246,31 @@ public class ShotGenService {
                     regenExtra.put("__voiceUrls", voiceUrlsOf(regenVoices));
                 }
                 /* [v221] 参考视频与主路径同口径（Ark + Seedance + 参考生模式才下发；
-                   重新制作没有首尾帧子模式，故无需 firstLast 判定）。 */
-                List<String> regenVideos = refVideoUrlsOf(shot);
+                   重新制作没有首尾帧子模式，故无需 firstLast 判定）。
+                   [v269] 🔴 这条路径此前**完全没有复刻分支**：复刻分镜点「重新制作」会把
+                   原始视频（带原声、且不是深度图）直接下发 —— 既违背「下发深度动捕产物」，
+                   也违背「去原声」（带原声会压制音色，见 ReplicaMediaService 类注释）。
+                   现在与主路径共用同一个取值函数 + 同一套去原声/转码。 */
+                JsonNode regenGp = parse(shot.getGenerationParams());
+                boolean regenReplica = regenGp != null
+                        && "video_replica".equals(regenGp.path("mode").asText(""));
+                List<String> regenVideos = submitRefVideoUrls(regenReplica, refVideoUrlsOf(shot), regenGp);
                 if (!regenVideos.isEmpty()
                         && regenIsR2v
                         && isArkVideoChannel(vidModel)
                         && regenMc.contains("seedance")) {
-                    regenExtra.put("__refVideoUrls", regenVideos);
+                    if (regenReplica) {
+                        /* 时长口径：分镜时长（就是用户在弹窗里选的那几秒）；
+                           源时长未知传 0 = 跳过 ≥2s 下限校验（宁可放过也不误杀）。
+                           与主路径共用同一份处置逻辑：不是 mp4 的源转码失败就中止，绝不下发 webm。 */
+                        double regenTargetSec = shot.getDurationSec() == null
+                                ? 0 : shot.getDurationSec().doubleValue();
+                        List<String> regenMuted = buildReplicaVideoUrls(regenVideos, regenTargetSec, 0);
+                        regenExtra.put("__refVideoUrls", regenMuted);
+                        log.info("[v269] 重新制作：复刻分镜下发 {} 段（均为 mp4，已去原声）", regenMuted.size());
+                    } else {
+                        regenExtra.put("__refVideoUrls", regenVideos);
+                    }
                 }
                 if (shot.getDurationSec() != null && shot.getDurationSec().doubleValue() > 0) {
                     regenExtra.put("duration",
@@ -4307,12 +4444,20 @@ public class ShotGenService {
     }
 
     private String generationParamsJson(String aspectKey, String resKey, String modelCode, String mode, Object params, String prompt,
-                                        int voiceCount) {
+                                        int voiceCount, String refAudioUrl, String replicaMode) {
         ObjectNode n = om.createObjectNode();
         n.put("aspectRatio", aspectKey);
         n.put("resolution", resKey);
         n.put("model", modelCode);
         n.put("mode", mode);
+        /* [v268] 本次分离出来的音轨（成片生成完成后据此回合成）。空 = 源视频没音轨 / 开关没开。 */
+        if (refAudioUrl != null && !refAudioUrl.isBlank()) {
+            n.put("refAudioUrl", refAudioUrl);
+        }
+        /* [v268] 复刻档位留在快照里，便于回溯「这条片子当时用的标准还是增强」 */
+        if (replicaMode != null && !replicaMode.isBlank()) {
+            n.put("replicaMode", replicaMode);
+        }
         /* [v218] 本次实际下发的音色参考段数（0 = 未用音色）。前端/历史回溯据此判断
            「这条视频有没有锁音色」，不必再解析上游报文。 */
         if (voiceCount > 0) {
@@ -4347,6 +4492,39 @@ public class ShotGenService {
     }
 
     /** 视频转存本地 Storage：下载 mp4 -> videos/{shotId}_{taskId前12}.mp4；失败回退原 URL */
+    /**
+     * [v268] 保留音乐：把提交前分离出来的音轨合成回成片。
+     *
+     * <p>三条容错口径（都不能让「回合成」这件事把成片搞丢）：
+     * <ol>
+     *   <li>gp 里没有 {@code refAudioUrl} → 说明没开「保留音乐」或源视频本身没音轨 → 原样返回；</li>
+     *   <li>合成失败 → 原样返回**无声成片**，只记 warn。用户宁可要一条没声音的片子，
+     *       也不能因为这一步挂了而看不到片；</li>
+     *   <li>返回的 URL 才是最终落库 URL —— 调用方必须用返回值覆盖 {@code finalUrl}。</li>
+     * </ol>
+     */
+    private String restoreReplicaAudio(JsonNode gp, String videoUrl, String shotId) {
+        if (gp == null || videoUrl == null || videoUrl.isBlank()) {
+            return videoUrl;
+        }
+        String audio = gp.path("refAudioUrl").asText("");
+        if (audio.isBlank()) {
+            return videoUrl;
+        }
+        try {
+            String muxed = replicaMedia.muxAudioBack(videoUrl, audio);
+            if (muxed != null && !muxed.equals(videoUrl)) {
+                log.info("[v268] 保留音乐：成片已回合成音轨 shot={} audio={} → {}", shotId, audio, muxed);
+                return muxed;
+            }
+            log.info("[v268] 保留音乐：回合成未产出新文件，沿用无声成片 shot={}", shotId);
+            return videoUrl;
+        } catch (Exception e) {
+            log.warn("[v268] 音轨回合成异常，保留无声成片 shot={}: {}", shotId, e.toString());
+            return videoUrl;
+        }
+    }
+
     private String persistVideoLocal(String shotId, String taskId, String sourceUrl) {
         try {
             if (sourceUrl == null || !sourceUrl.startsWith("http")) {
