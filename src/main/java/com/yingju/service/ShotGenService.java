@@ -705,8 +705,14 @@ public class ShotGenService {
                     + "同时 durationSec 必须**至少够把该分镜的 dialogue 按 " + dialogueSpeed
                     + " 倍语速读完**（每分镜对白不超过 " + Math.round(shotMaxDuration * dialogueSpeed * 3)
                     + " 字），读不完就是时长给短了\n"
-                    + "- 每个镜头时长目标 " + lensAvgDuration + " 秒、最大 " + lensMaxDuration
-                    + " 秒（durationSec 取 0.5 的倍数，不超 " + lensMaxDuration + "）\n"
+                    /* [v271-fix] 这里原来写的是「每个镜头时长目标 lensAvg、最大 lensMax
+                       （durationSec 取 0.5 的倍数，不超 lensMax）」。问题：lensMax 是**镜头级**
+                       口径，套到**分镜级**的 durationSec 上，会和上面「每分镜 3-4 句 / 不超过
+                       dialogueMaxChars 字」正面冲突 —— 18 分镜 × 5 秒只有 90 秒，装不下 1000+ 字台词，
+                       模型只能靠砍台词来迁就 5 秒，用户看到的就是「台词变短、丢句」。
+                       镜头拆分由 LensService 在后面单独做，这里根本不该把镜头时长告诉模型。 */
+                    + "- durationSec 指的是**这一个分镜**的总时长，必须够把它自己的 dialogue 按 "
+                    + dialogueSpeed + "x 语速读完；分镜内部怎么切镜头由系统处理，你不用输出\n"
                     + countHint
                     + "- **title 必须是语义化的画面标题（如「林深闯入密室」「镜墟拒绝指令」），严禁「全景·固定」「镜头1」这类机位/序号拼接**\n"
                     + "- **剧本里每一行「【旁白】…」和每一行「角色：台词」都必须分派到某个分镜，一条都不许遗漏、不许改写或缩写**\n"
@@ -721,10 +727,15 @@ public class ShotGenService {
                     + "- 每镜头标注出场角色的起始状态(startCharacterState)与终止状态(endCharacterState)，格式如「林晚晚：平静→愤怒」或空串\n\n"
                     + "严格只返回一个 JSON 对象，禁止任何额外文字或 markdown 代码块标记，结构：\n"
                     + "{\"shots\":[{\"title\":\"语义化画面标题\",\"shotSize\":\"景别\",\"cameraMovement\":\"运镜\","
+                    + "\"composition\":\"构图\","
                     + "\"visualDescription\":\"画面描述\",\"motionDescription\":\"运动描述\",\"characterAction\":\"人物动作\","
-                    /* [v193-需求3] 示例值从 2.0 改为 8.0：旧的 2.0 会让 LLM 倾向抄这个数字，
-                       而 8.0 更能体现「按内容量自己决定」的口径（示例值本身就是强暗示）。 */
-                    + "\"dialogue\":\"角色：台词（旁白用（旁白）前缀）\",\"durationSec\":8.0,"
+                    + "\"dialogue\":\"角色：台词（旁白用（旁白）前缀）\",\"voiceRate\":4,"
+                    + "\"lightingTone\":\"光影色调\",\"comicEffect\":\"漫画特效\","
+                    + "\"transition\":\"转场\",\"remark\":\"备注\","
+                    /* [v271-fix] durationSec 示例值不再写死 2.0/8.0 —— 示例值本身就是强暗示，
+                       写死会与「目标 shotAvg 秒」互相拉扯（实测报文里是 2.0，模型就倾向给 2 秒）。
+                       直接用目标值代入，示例与要求天然一致。 */
+                    + "\"durationSec\":" + shotAvgDuration + ","
                     + "\"startCharacterState\":\"角色起始状态\","
                     + "\"endCharacterState\":\"角色终止状态\"}]}";
             /* 变量多于 10 对，Map.of 放不下 → 用 LinkedHashMap */
@@ -758,15 +769,23 @@ public class ShotGenService {
                    ② **列 → JSON 字段映射**：skill 的列名（构图/光影色调/配音语速…）与字段名不同，
                       不给映射模型不会自己对应，结果就是 record 里新加的 5 个字段全空。 */
                 prompt = prompt + "\n\n以下为本次启用的技能口径。"
-                        + "与上面的要求冲突时**以技能口径为准**，但**输出格式一律例外**："
-                        + "必须严格按上面指定的 JSON 结构返回；技能里写的「表格」只是说明需要哪些列，"
-                        + "**不要真的输出 markdown 表格、不要输出散文、不要加代码块标记**。\n"
+                        + "与上面的要求冲突时**以技能口径为准**，但下面三条一律例外：\n"
+                        + "  ① **输出格式**：必须严格按上面指定的 JSON 结构返回；技能里写的「表格」只是"
+                        + "说明需要哪些列，**不要真的输出 markdown 表格、不要输出散文、不要加代码块标记**。\n"
+                        + "  ② **时长**：技能「时长」列给的秒数区间只作参考，实际一律按上面系统要求的"
+                        + "「目标 " + shotAvgDuration + " 秒、上限 " + shotMaxDuration + " 秒、"
+                        + "且必须够把该分镜台词读完」来定 —— 技能给的 0.5~6 秒是单镜头节奏，"
+                        + "本系统一个分镜要装 3-4 句对白，照抄会把台词挤掉。\n"
+                        + "  ③ **台词写法**：dialogue 里**只写台词正文**（角色名：台词；旁白加（旁白）前缀），"
+                        + "不要加【口播：】【字幕：】【内心独白：】这类标记 —— "
+                        + "dialogue 会直接送配音，加了标记配音会把「口播」念出来。\n"
                         + "技能里的列必须按下面对应关系写成 JSON 字段（字段名一个字都不能改）：\n"
-                        + "  时长→durationSec（秒，取 0.5 的倍数）｜景别→shotSize｜运镜→cameraMovement｜"
+                        + "  时长→durationSec｜景别→shotSize｜运镜→cameraMovement｜"
                         + "构图→composition｜画面内容→visualDescription｜运动→motionDescription｜"
                         + "人物动作→characterAction｜台词/字幕→dialogue｜"
                         + "配音语速→voiceRate（填数字，单位**字/秒**，如 4 或 5.5，**绝对不要填倍率**）｜"
                         + "光影色调→lightingTone｜漫画特效→comicEffect｜转场→transition｜备注→remark\n"
+                        + "技能「备注」列的【钩子镜头】【反应镜】【悬念留白】等标记写进 remark 字段。"
                         + "镜号不用输出（系统按数组顺序自动编号）。"
                         + skillBlock;
             }
