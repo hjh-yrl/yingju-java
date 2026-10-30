@@ -85,6 +85,21 @@ yingju:
       bucket: yingju
       # MinIO 对象的公网访问前缀（模型 API 要能下载；连云服务器时改 http://<公网IP或域名>:9000 或 Nginx 反代地址）
       public-base: http://localhost:9000/yingju
+  # [v281] 短信通道：log=只写日志（本地联调零成本，验证码进后端日志）/ aliyun=真实发送
+  # 阿里云开通顺序：① 账号实名 ② 短信签名报备（用营业执照全称或已备案品牌）③ 验证码模板报备
+  # AK/SK 与签名/模板一律走环境变量，绝不入库；provider=aliyun 时四项缺一，后端启动即失败
+  sms:
+    provider: log
+    access-key-id: ${ALIYUN_SMS_AK:}
+    access-key-secret: ${ALIYUN_SMS_SK:}
+    sign-name: ${ALIYUN_SMS_SIGN:}
+    template-code: ${ALIYUN_SMS_TEMPLATE:}
+    cooldown-seconds: 60          # 同号发送冷却
+    daily-limit-per-phone: 10     # 同号日限，防单号轰炸
+    daily-limit-per-ip: 50        # 同 IP 日限，防刷短信费
+    max-verify-attempts: 5        # 验证码错 5 次即作废，防爆破
+    code-ttl-seconds: 300         # 有效期 5 分钟
+    trust-proxy: false            # 后端在 Nginx 后面才改 true，否则 XFF 可伪造、IP 限流失效
   render:
     ffmpeg-bin: ./ffmpeg/bin/ffmpeg.exe   # 成片合成 FFmpeg 可执行文件路径
   # [B6] 视频拆解（外链/上传 → 剧本初稿）：抖音解析用 Chrome 无头浏览器 + 视觉模型理解画面

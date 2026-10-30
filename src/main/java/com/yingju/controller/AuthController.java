@@ -4,6 +4,7 @@ import com.yingju.dto.Dtos;
 import com.yingju.security.LoginUser;
 import com.yingju.security.UserContext;
 import com.yingju.service.AuthService;
+import com.yingju.sms.SmsProperties;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -19,14 +20,36 @@ import org.springframework.web.bind.annotation.RestController;
 public class AuthController {
 
     private final AuthService authService;
+    private final SmsProperties smsProps;
 
-    public AuthController(AuthService authService) {
+    public AuthController(AuthService authService, SmsProperties smsProps) {
         this.authService = authService;
+        this.smsProps = smsProps;
     }
 
     @PostMapping("/auth/send-sms-code")
-    public Dtos.SendSmsResp sendSms(@RequestBody Dtos.SmsSendReq req) {
-        return authService.sendSmsCode(req.phone(), req.scene());
+    public Dtos.SendSmsResp sendSms(@RequestBody Dtos.SmsSendReq req, HttpServletRequest request) {
+        return authService.sendSmsCode(req.phone(), req.scene(), clientIp(request));
+    }
+
+    /**
+     * [v281] 取客户端 IP 用于短信 IP 级日限。
+     * 只有显式开启 yingju.sms.trust-proxy 才读 X-Forwarded-For——XFF 是客户端可伪造的，
+     * 无脑信任等于把 IP 限流白送；未启用反代时一律用 remoteAddr。
+     */
+    private String clientIp(HttpServletRequest request) {
+        if (smsProps.isTrustProxy()) {
+            String xff = request.getHeader("X-Forwarded-For");
+            if (xff != null && !xff.isBlank()) {
+                int comma = xff.indexOf(',');
+                return (comma > 0 ? xff.substring(0, comma) : xff).trim();
+            }
+            String realIp = request.getHeader("X-Real-IP");
+            if (realIp != null && !realIp.isBlank()) {
+                return realIp.trim();
+            }
+        }
+        return request.getRemoteAddr();
     }
 
     @PostMapping("/auth/register-by-phone")

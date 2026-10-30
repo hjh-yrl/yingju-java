@@ -1,6 +1,7 @@
 package com.yingju.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.yingju.common.ApiException;
 import com.yingju.dto.Dtos;
 import com.yingju.dto.Mappers;
@@ -15,19 +16,25 @@ import com.yingju.mapper.SmsCodeMapper;
 import com.yingju.mapper.TenantMapper;
 import com.yingju.mapper.UserMapper;
 import com.yingju.security.LoginUser;
+import com.yingju.sms.SmsAttemptRecorder;
+import com.yingju.sms.SmsProperties;
+import com.yingju.sms.SmsSender;
 import com.yingju.util.Secure;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.Date;
 import java.util.List;
 import java.util.regex.Pattern;
 
 /**
  * 认证/会话服务。语义对齐线上 /auth/* 全部端点：
- *  - 短信 60s 冷却 / 5min 有效 / 一次性核销；devCode 直接回传便于本地联调
+ *  - 短信由 SmsSender 下发（[v281] 真实通道 aliyun / 日志通道 log）；60s 冷却 / 5min 有效 / 一次性核销 /
+ *    手机号+IP 双日限 / 失败 5 次作废
  *  - token = 64hex；有效期 30 天（拦截器内滑动续期）
  *  - 注册赠送 1000 积分并写 recharge 流水（node 注册赠送）
  */
@@ -38,7 +45,6 @@ public class AuthService {
     private static final Pattern PHONE = Pattern.compile("^1[3-9]\\d{9}$");
     // [BUG修复] 原 int 存 30*86400_000=2.592e9ms 超过 Integer.MAX_VALUE 溢出为负(~-19.7天) → 会话立即过期；改 long
     private static final long SESSION_TTL_MS = 30L * 86400_000;
-    private static final int SMS_TTL_MS = 5 * 60_000;
     private static final String DEFAULT_TENANT = "星芒传媒";
 
     private final UserMapper userMapper;
@@ -46,19 +52,26 @@ public class AuthService {
     private final SessionMapper sessionMapper;
     private final SmsCodeMapper smsCodeMapper;
     private final PointsTransactionMapper pointsTransactionMapper;
+    private final SmsSender smsSender;
+    private final SmsProperties smsProps;
+    private final SmsAttemptRecorder attemptRecorder;
 
     public AuthService(UserMapper userMapper, TenantMapper tenantMapper, SessionMapper sessionMapper,
-                       SmsCodeMapper smsCodeMapper, PointsTransactionMapper pointsTransactionMapper) {
+                       SmsCodeMapper smsCodeMapper, PointsTransactionMapper pointsTransactionMapper,
+                       SmsSender smsSender, SmsProperties smsProps, SmsAttemptRecorder attemptRecorder) {
         this.userMapper = userMapper;
         this.tenantMapper = tenantMapper;
         this.sessionMapper = sessionMapper;
         this.smsCodeMapper = smsCodeMapper;
         this.pointsTransactionMapper = pointsTransactionMapper;
+        this.smsSender = smsSender;
+        this.smsProps = smsProps;
+        this.attemptRecorder = attemptRecorder;
     }
 
     /* ---------------- 短信 ---------------- */
 
-    public Dtos.SendSmsResp sendSmsCode(String phone, String scene) {
+    public Dtos.SendSmsResp sendSmsCode(String phone, String scene, String ip) {
         String phoneNo = phone == null ? "" : phone.trim();
         if (!PHONE.matcher(phoneNo).matches()) {
             throw ApiException.badRequest("请输入正确的手机号");
@@ -68,25 +81,64 @@ public class AuthService {
                 throw ApiException.notFound("该手机号尚未注册");
             }
         }
-        // 60s 冷却
+        long nowMs = System.currentTimeMillis();
+        int cooldown = smsProps.getCooldownSeconds();
+
+        // 冷却：同一手机号 N 秒内只允许一条
         SmsCode recent = smsCodeMapper.selectOne(new LambdaQueryWrapper<SmsCode>()
                 .eq(SmsCode::getPhone, phoneNo)
-                .ge(SmsCode::getCreatedAt, new Date(System.currentTimeMillis() - 60_000))
+                .ge(SmsCode::getCreatedAt, new Date(nowMs - cooldown * 1000L))
                 .orderByDesc(SmsCode::getCreatedAt)
                 .last("limit 1"));
         if (recent != null) {
-            throw new ApiException(429, "验证码发送过于频繁，请 60 秒后再试");
+            throw new ApiException(429, "验证码发送过于频繁，请 " + cooldown + " 秒后再试");
         }
+
+        /* [v281] 双日限：缺了这两道，一个脚本就能把短信费刷穿（阿里云 0.045 元/条，10 万条 4500 元）。
+           手机号级防单号轰炸，IP 级防同一出口批量刷。 */
+        Date dayStart = startOfToday();
+        Long phoneToday = smsCodeMapper.selectCount(new LambdaQueryWrapper<SmsCode>()
+                .eq(SmsCode::getPhone, phoneNo)
+                .ge(SmsCode::getCreatedAt, dayStart));
+        if (phoneToday != null && phoneToday >= smsProps.getDailyLimitPerPhone()) {
+            log.warn("[SMS] 手机号日限命中 phone={} count={}", maskPhone(phoneNo), phoneToday);
+            throw new ApiException(429, "该手机号今日发送次数已达上限，请明天再试");
+        }
+        if (ip != null && !ip.isBlank()) {
+            Long ipToday = smsCodeMapper.selectCount(new LambdaQueryWrapper<SmsCode>()
+                    .eq(SmsCode::getIp, ip)
+                    .ge(SmsCode::getCreatedAt, dayStart));
+            if (ipToday != null && ipToday >= smsProps.getDailyLimitPerIp()) {
+                log.warn("[SMS] IP 日限命中 ip={} count={}", ip, ipToday);
+                throw new ApiException(429, "当前网络发送过于频繁，请稍后再试");
+            }
+        }
+
         String code = Secure.smsCode();
         SmsCode row = new SmsCode();
         row.setPhone(phoneNo);
         row.setCode(code);
-        row.setExpireAt(new Date(System.currentTimeMillis() + SMS_TTL_MS));
+        row.setExpireAt(new Date(nowMs + smsProps.getCodeTtlSeconds() * 1000L));
         row.setUsed(false);
+        row.setIp(ip);
+        row.setAttempts(0);
         smsCodeMapper.insert(row);
-        // 真实短信通道未接入：开发环境直接返回验证码便于联调（与线上一致）
-        log.info("[SMS] phone={} scene={} code={}", phoneNo, scene == null ? "register" : scene, code);
-        return new Dtos.SendSmsResp(true, phoneNo, code, 300);
+
+        try {
+            smsSender.sendCode(phoneNo, code, scene);
+        } catch (RuntimeException e) {
+            /* [v281] 发不出去必须立刻作废这条码：否则用户收不到码、还要被 60s 冷却 + 日限继续拦住，
+               等于一次上游抖动就把这个号码锁死。 */
+            smsCodeMapper.update(null, new LambdaUpdateWrapper<SmsCode>()
+                    .set(SmsCode::getUsed, true)
+                    .eq(SmsCode::getId, row.getId()));
+            throw e;
+        }
+
+        log.info("[SMS] 验证码已生成 phone={} scene={} provider={}", maskPhone(phoneNo),
+                scene == null || scene.isBlank() ? "register" : scene, smsProps.getProvider());
+        String devCode = smsSender.logOnly() ? code : null;
+        return new Dtos.SendSmsResp(true, phoneNo, devCode, smsProps.getCodeTtlSeconds());
     }
 
     /* ---------------- 注册 ---------------- */
@@ -269,10 +321,32 @@ public class AuthService {
                 .ge(SmsCode::getExpireAt, new Date())
                 .orderByDesc(SmsCode::getCreatedAt)
                 .last("limit 1"));
-        if (sms == null || !sms.getCode().equals(code)) {
+        if (sms == null) {
             throw ApiException.badRequest("验证码错误或已过期");
         }
-        return sms;
+        if (code != null && sms.getCode().equals(code)) {
+            return sms;
+        }
+        /* [v281] 失败计数：原实现「错就一直错」，6 位码 5 分钟能试上百万次 → 实际可爆破。
+           🔴 必须交给 SmsAttemptRecorder（REQUIRES_NEW）：本方法外层是 @Transactional，直接在这里
+           写 attempts/used 会被「校验失败抛异常」触发的回滚一起抹掉，防护等于没加。 */
+        int next = attemptRecorder.bump(sms.getId(), smsProps.getMaxVerifyAttempts());
+        if (next >= smsProps.getMaxVerifyAttempts()) {
+            throw ApiException.badRequest("验证码错误次数过多，请重新获取");
+        }
+        throw ApiException.badRequest("验证码错误或已过期");
+    }
+
+    /** [v281] 本地时区当天 00:00，用于日限统计 */
+    private static Date startOfToday() {
+        return Date.from(LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant());
+    }
+
+    /** [v281] 日志里不打完整手机号 */
+    private static String maskPhone(String phone) {
+        return phone != null && phone.length() == 11
+                ? phone.substring(0, 3) + "****" + phone.substring(7)
+                : phone;
     }
 
     private Dtos.UserDto tenantDto(User user) {
