@@ -1,0 +1,15 @@
+# [v285] api 进程（拆分部署时的 Web 侧）：只接 HTTP，不执行渲染、不跑调度
+#
+# 启动：java -jar app.jar --spring.profiles.active=api
+#   · 提交渲染 → 只落一条 status=pending 的记录就返回（不等 ffmpeg），由 worker 在 3s 内认领
+#   · dispatch-enabled=false：心跳/孤儿回收/捞取执行全交给 worker，本进程不碰（否则又把 ffmpeg 拉回来）
+#   · inline-submit=false：本进程绝不直接开跑。🔴 必须同时关调度，否则「提交即跑」等于没拆进程
+#
+# 保留 startup-cleanup.enabled=true：本进程拥有剧本生成与一键流水线的执行权，
+# 启动时清理的是自己上一个已死进程留下的闸门（单副本前提下成立）。
+yingju:
+  render:
+    inline-submit: false
+    dispatch-enabled: false
+  startup-cleanup:
+    enabled: true

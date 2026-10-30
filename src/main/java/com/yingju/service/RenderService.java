@@ -83,6 +83,16 @@ public class RenderService {
      */
     private final RenderTaskClaimer claimer;
 
+    /**
+     * [v285] 本进程收到 HTTP 提交时，是否直接开跑渲染。
+     * <p>默认 true（单进程部署：提交即跑，零等待）。拆 web / worker 部署时 web 侧置 false，
+     * 提交只落一条 pending 行，等 worker 认领执行 —— 这才叫「渲染挪出 Web 进程」；
+     * 只把调度任务关掉而这里仍为 true，渲染照旧在 web 进程里跑，等于没挪。
+     */
+    private final boolean inlineSubmit;
+    /** [v285] 本进程是否运行渲染调度（心跳 / 孤儿回收 / 捞取执行）。仅用于启动期自检告警。 */
+    private final boolean dispatchEnabled;
+
     public RenderService(ProjectMapper projectMapper, EpisodeMapper episodeMapper,
                          SceneMapper sceneMapper, ShotMapper shotMapper,
                          RenderTimelineMapper timelineMapper, RenderOutputMapper outputMapper,
@@ -90,7 +100,9 @@ public class RenderService {
                          @Value("${yingju.render.ffmpeg-bin:./ffmpeg/bin/ffmpeg.exe}") String ffmpegBin,
                          @Value("${yingju.render.ffprobe-bin:./ffmpeg/bin/ffprobe.exe}") String ffprobeBin,
                          @Value("${yingju.render.subtitle-font:}") String subtitleFontCfg,
-                         @Value("${yingju.storage.local-dir:./uploads}") String uploadsDir) {
+                         @Value("${yingju.storage.local-dir:./uploads}") String uploadsDir,
+                         @Value("${yingju.render.inline-submit:true}") boolean inlineSubmit,
+                         @Value("${yingju.render.dispatch-enabled:true}") boolean dispatchEnabled) {
         this.projectMapper = projectMapper;
         this.episodeMapper = episodeMapper;
         this.sceneMapper = sceneMapper;
@@ -103,7 +115,21 @@ public class RenderService {
         this.ffmpegBin = ffmpegBin;
         this.ffprobeBin = ffprobeBin;
         this.uploadsDir = uploadsDir;
+        this.inlineSubmit = inlineSubmit;
+        this.dispatchEnabled = dispatchEnabled;
         this.subtitleFont = resolveSubtitleFont(subtitleFontCfg);
+    }
+
+    /**
+     * [v285] 启动打印本进程的渲染执行权，便于一眼确认拆分部署是否真的生效
+     * （api 应为 false/false，worker 应为 false/true，单进程应为 true/true）。
+     * <p>「两者都 false」的告警放在 YingjuApplication 里做：那里能拿到 active profile，
+     * 才能区分「拆分模式下的 api（正常）」与「单进程部署误配（真的会卡住）」——
+     * 放在这里无脑告警的话，每次 api 重启都会喊一次，喊多了就没人看了。
+     */
+    @jakarta.annotation.PostConstruct
+    public void logRenderCapability() {
+        log.info("[render] 本进程执行渲染={} 运行渲染调度={}", inlineSubmit, dispatchEnabled);
     }
 
     /**
@@ -306,12 +332,28 @@ public class RenderService {
            ② claim 是 UPDATE ... WHERE status='pending' 的 CAS，affected==1 才算真抢到。
            注意这里不能写成「先查询判断有没有在跑」——那正是并发穿透的老路。 */
         String reserved = claimer.reserveAndCreate(o);
-        if (reserved == null || !claimer.claim(reserved)) {
+        if (reserved == null) {
             return new Dtos.RenderSubmitResp(true, "该集正在合成中，请稍候", null, 0, null);
         }
         /* [v283] 提交即把项目进度归零：原实现不重置，render-status 会先把上一次的 100 和旧 URL
            返回给前端，界面瞬间显示「已完成」。旧成片 URL 保留，用户仍能看到上一版。 */
         resetProjectProgress(projectId);
+
+        /* [v285] 渲染执行体归属：
+           · inline-submit=true（单进程部署）：本进程认领并立即开跑，用户零等待；
+           · inline-submit=false（web / worker 拆分）：本进程**只落 pending 行，不 claim**。
+             🔴 这里绝不能「先 claim 再交给别人跑」：认领后本进程不执行，这一行会以
+             status=rendering + 本实例 owner 停在库里，只能等 60s 心跳超时被回收重跑
+             → 用户白等一分钟。让 worker 从 pending 认领才是零浪费。 */
+        if (!inlineSubmit) {
+            log.info("[render] 已建单，等 worker 认领 output={} project={} ep={}", reserved, projectId, episodeNo);
+            return new Dtos.RenderSubmitResp(true, "已开始合成", null, 0, reserved);
+        }
+
+        if (!claimer.claim(reserved)) {
+            /* 落库后被别的实例抢走（极少见）：说明已有执行体在跑，不算失败 */
+            return new Dtos.RenderSubmitResp(true, "该集正在合成中，请稍候", null, 0, null);
+        }
         renderExecutor.submit(() -> runClaimed(reserved, projectId, episodeNo, mixVoice, burnSub, clips));
         return new Dtos.RenderSubmitResp(true, "已开始合成", null, 0, reserved);
     }

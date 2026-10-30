@@ -1,0 +1,32 @@
+# [v285] 渲染 worker 进程：只跑 ffmpeg 与后台调度，不监听任何端口
+#
+# 启动：java -jar app.jar --spring.profiles.active=worker
+#   · web-application-type=none → 不启动 Tomcat，纯后台进程（不会占端口、不会被当成 web 实例）
+#   · 提交渲染的 HTTP 请求仍由 api 进程接；api 只落一条 pending 行，本进程在 dispatch-interval-ms
+#     内认领并开跑 → ffmpeg 不再和 Tomcat 抢 CPU / 共享堆
+#
+# 🔴 硬前置：storage 必须是 minio（不是 local）
+#   api 进程要把成片 URL 返回给浏览器 / 分享给模型。若两个进程各用本地磁盘 ./uploads，
+#   worker 写进自己容器的盘、api 读的是自己那份 → 成片 404。单机本地联调拆进程时尤其容易踩。
+#
+# 🔴 不要给本进程开 yingju.startup-cleanup.enabled：它不跑剧本生成与一键流水线，
+#   启动时全清闸门会误杀 api 进程正在跑的任务（表现为同项目并发跑两份剧本、莫名重复扣费）。
+spring:
+  main:
+    web-application-type: none
+
+yingju:
+  render:
+    inline-submit: false          # 本进程永不通过 HTTP 提交渲染（它没有 HTTP）
+    dispatch-enabled: true        # 调度归本进程
+    dispatch-interval-ms: 3000    # 3s 一跳：直接等于「用户点完合成到真的开跑」的等待上限
+    dispatch-initial-delay-ms: 3000
+  startup-cleanup:
+    enabled: false
+
+server:
+  port: 0                        # 不会被使用（web-application-type=none），写 0 避免误配端口冲突
+
+logging:
+  level:
+    com.yingju: info

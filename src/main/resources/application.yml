@@ -109,6 +109,16 @@ yingju:
     trust-proxy: false            # 后端在 Nginx 后面才改 true，否则 XFF 可伪造、IP 限流失效
   render:
     ffmpeg-bin: ./ffmpeg/bin/ffmpeg.exe   # 成片合成 FFmpeg 可执行文件路径
+    # [v285] 渲染执行体归属 —— 默认值 = 单进程部署（HTTP 与 ffmpeg 同一个 JVM，提交即跑）
+    #   拆成 web + worker 两个进程时：web 用 application-api.yml，worker 用 application-worker.yml
+    inline-submit: true           # HTTP 提交时本进程是否直接开跑渲染（false=只落 pending 行等 worker 认领）
+    dispatch-enabled: true        # 是否运行后台调度（心跳/孤儿回收/捞取执行）
+    dispatch-interval-ms: 10000   # 调度周期；worker 侧建议 3000（= 提交到开跑的等待时间）
+    dispatch-initial-delay-ms: 20000
+  # [v285] 启动期全局清理（流水线自恢复 + 剧本生成闸门全清）—— 只在「拥有这两种执行权」的进程里开
+  #   worker 进程必须 false，否则它一启动就把 api 进程正在跑的剧本闸门全释放 → 同项目并发跑两份
+  startup-cleanup:
+    enabled: true
   # [B6] 视频拆解（外链/上传 → 剧本初稿）：抖音解析用 Chrome 无头浏览器 + 视觉模型理解画面
   reverse:
     chrome-bin: ""                # Chrome/Edge 可执行文件；留空自动探测（Windows: Chrome/Edge；Linux: google-chrome/chromium）
