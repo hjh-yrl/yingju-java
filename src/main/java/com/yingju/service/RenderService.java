@@ -36,8 +36,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -79,12 +77,16 @@ public class RenderService {
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     };
     private final ExecutorService renderExecutor = Executors.newFixedThreadPool(2);
-    private final Set<String> renderInFlight = ConcurrentHashMap.newKeySet();
+    /**
+     * [v283] 原 {@code renderInFlight}（进程内 Set）已删除：重启即清空 → rendering 行永久卡死；
+     * 多实例各持一份 → 同一集会并行渲染。调度权改为 DB 认领 + 心跳，见 {@link RenderTaskClaimer}。
+     */
+    private final RenderTaskClaimer claimer;
 
     public RenderService(ProjectMapper projectMapper, EpisodeMapper episodeMapper,
                          SceneMapper sceneMapper, ShotMapper shotMapper,
                          RenderTimelineMapper timelineMapper, RenderOutputMapper outputMapper,
-                         StorageService storage, ObjectMapper om,
+                         StorageService storage, ObjectMapper om, RenderTaskClaimer claimer,
                          @Value("${yingju.render.ffmpeg-bin:./ffmpeg/bin/ffmpeg.exe}") String ffmpegBin,
                          @Value("${yingju.render.ffprobe-bin:./ffmpeg/bin/ffprobe.exe}") String ffprobeBin,
                          @Value("${yingju.render.subtitle-font:}") String subtitleFontCfg,
@@ -97,6 +99,7 @@ public class RenderService {
         this.outputMapper = outputMapper;
         this.storage = storage;
         this.om = om;
+        this.claimer = claimer;
         this.ffmpegBin = ffmpegBin;
         this.ffprobeBin = ffprobeBin;
         this.uploadsDir = uploadsDir;
@@ -275,30 +278,11 @@ public class RenderService {
         }
         boolean mixVoice = withVoice == null || withVoice;
         int ep = episodeNo == null ? 0 : episodeNo;
-        String lockKey = projectId + ":" + ep;
-        if (!renderInFlight.add(lockKey)) {
-            return new Dtos.RenderSubmitResp(true, "该集正在合成中，请稍候", null, 0, null);
-        }
-        /* 时间线片段：已保存优先，否则回退该集已出片分镜（整段） */
-        List<Dtos.TimelineClipDto> clips = null;
-        Boolean burnCfg = null;
-        RenderTimeline tl = findTimeline(projectId, ep);
-        if (tl != null) {
-            clips = parseClips(tl.getClips());
-            burnCfg = tl.getBurnSubtitle() == null || tl.getBurnSubtitle() == 1;
-        }
-        boolean burnSub = burnSubtitle == null ? (burnCfg == null || burnCfg) : burnSubtitle;
-        if (clips == null || clips.isEmpty()) {
-            List<Shot> shots = collectShots(projectId, episodeNo);
-            if (shots.isEmpty()) {
-                renderInFlight.remove(lockKey);
-                throw ApiException.badRequest("该集还没有已生成视频的分镜，无法合成");
-            }
-            clips = new ArrayList<>();
-            for (Shot s : shots) {
-                clips.add(new Dtos.TimelineClipDto(s.getId(), 0.0, durationOf(s), false));
-            }
-        }
+        /* 时间线片段：已保存优先，否则回退该集已出片分镜（整段）
+           [v283] 抽到 buildClipPlan：定时推进 / 重启恢复要用同一套推导，不能再抄一份 */
+        ClipPlan plan = buildClipPlan(projectId, episodeNo, burnSubtitle);
+        List<Dtos.TimelineClipDto> clips = plan.clips();
+        boolean burnSub = plan.burnSub();
         String outputId = Secure.uuid();
         RenderOutput o = new RenderOutput();
         o.setId(outputId);
@@ -309,23 +293,110 @@ public class RenderService {
         o.setDurationMs(0);
         o.setClipCount(clips.size());
         o.setWithVoice(mixVoice ? 1 : 0);
-        o.setStatus("rendering");
+        o.setBurnSubtitle(burnSub ? 1 : 0);
+        o.setStatus("pending");
         o.setProgress(0);
+        o.setRetryCount(0);
         o.setCreatedAt(new Date());
         o.setUpdatedAt(new Date());
-        outputMapper.insert(o);
-        List<Dtos.TimelineClipDto> finalClips = clips;
-        renderExecutor.submit(() -> {
-            try {
-                doRender(projectId, episodeNo, mixVoice, burnSub, outputId, finalClips);
-            } catch (Exception e) {
-                log.error("[render] 成片渲染失败 project={} ep={}: {}", projectId, episodeNo, e.getMessage());
-                failOutput(outputId, projectId, e.getMessage());
-            } finally {
-                renderInFlight.remove(lockKey);
+
+        /* [v283] 两道闸门，缺一不可：
+           ① reserveAndCreate 在事务里 FOR UPDATE 查重并插 pending 行——否则两个并发请求
+              「都查不到已有任务」然后各插一条，最后还是并行渲染；
+           ② claim 是 UPDATE ... WHERE status='pending' 的 CAS，affected==1 才算真抢到。
+           注意这里不能写成「先查询判断有没有在跑」——那正是并发穿透的老路。 */
+        String reserved = claimer.reserveAndCreate(o);
+        if (reserved == null || !claimer.claim(reserved)) {
+            return new Dtos.RenderSubmitResp(true, "该集正在合成中，请稍候", null, 0, null);
+        }
+        /* [v283] 提交即把项目进度归零：原实现不重置，render-status 会先把上一次的 100 和旧 URL
+           返回给前端，界面瞬间显示「已完成」。旧成片 URL 保留，用户仍能看到上一版。 */
+        resetProjectProgress(projectId);
+        renderExecutor.submit(() -> runClaimed(reserved, projectId, episodeNo, mixVoice, burnSub, clips));
+        return new Dtos.RenderSubmitResp(true, "已开始合成", null, 0, reserved);
+    }
+
+    /** [v283] 片段推导结果：时间线优先，回退到该集已出片分镜 */
+    private record ClipPlan(List<Dtos.TimelineClipDto> clips, boolean burnSub) {
+    }
+
+    /**
+     * [v283] 构建渲染片段清单。提交、定时推进、重启恢复三条路径共用，
+     * 保证恢复出来的任务与用户当初提交的完全一致（不再凭当前时间线重新猜）。
+     */
+    private ClipPlan buildClipPlan(String projectId, Integer episodeNo, Boolean burnSubtitleOverride) {
+        int ep = episodeNo == null ? 0 : episodeNo;
+        List<Dtos.TimelineClipDto> clips = null;
+        Boolean burnCfg = null;
+        RenderTimeline tl = findTimeline(projectId, ep);
+        if (tl != null) {
+            clips = parseClips(tl.getClips());
+            burnCfg = tl.getBurnSubtitle() == null || tl.getBurnSubtitle() == 1;
+        }
+        boolean burnSub = burnSubtitleOverride == null ? (burnCfg == null || burnCfg) : burnSubtitleOverride;
+        if (clips == null || clips.isEmpty()) {
+            List<Shot> shots = collectShots(projectId, episodeNo);
+            if (shots.isEmpty()) {
+                throw ApiException.badRequest("该集还没有已生成视频的分镜，无法合成");
             }
-        });
-        return new Dtos.RenderSubmitResp(true, "已开始合成", null, 0, outputId);
+            clips = new ArrayList<>();
+            for (Shot s : shots) {
+                clips.add(new Dtos.TimelineClipDto(s.getId(), 0.0, durationOf(s), false));
+            }
+        }
+        return new ClipPlan(clips, burnSub);
+    }
+
+    /** [v283] 已认领任务的执行体：提交路径与定时推进路径共用，收尾一律落终态 */
+    private void runClaimed(String outputId, String projectId, Integer episodeNo, boolean mixVoice,
+                            boolean burnSub, List<Dtos.TimelineClipDto> clips) {
+        try {
+            doRender(projectId, episodeNo, mixVoice, burnSub, outputId, clips);
+        } catch (Exception e) {
+            log.error("[render] 成片渲染失败 project={} ep={}: {}", projectId, episodeNo, e.getMessage());
+            failOutput(outputId, projectId, e.getMessage());
+        }
+    }
+
+    private void resetProjectProgress(String projectId) {
+        try {
+            projectMapper.update(null, new LambdaUpdateWrapper<Project>()
+                    .set(Project::getExportProgress, 0)
+                    .set(Project::getUpdatedAt, new Date())
+                    .eq(Project::getId, projectId));
+        } catch (Exception e) {
+            log.warn("[render] 重置项目进度失败 project={}: {}", projectId, e.getMessage());
+        }
+    }
+
+    /**
+     * [v283] 定时推进：捞 pending 任务并执行。
+     * <p>这是「服务重启后任务能继续」的落地方式——重启前 {@code rendering} 的行由心跳超时
+     * 回收成 {@code pending}，再由本方法重新认领执行；用户不需要重新点一次合成。
+     *
+     * @return 本轮成功认领并提交执行的任务数
+     */
+    public int drivePending(int max) {
+        List<RenderOutput> pending = claimer.listPending(max);
+        int started = 0;
+        for (RenderOutput o : pending) {
+            if (!claimer.claim(o.getId())) {
+                continue; // 被别的实例抢走了，正常
+            }
+            boolean mixVoice = o.getWithVoice() == null || o.getWithVoice() == 1;
+            boolean burnSub = o.getBurnSubtitle() == null || o.getBurnSubtitle() == 1;
+            try {
+                ClipPlan plan = buildClipPlan(o.getProjectId(), o.getEpisodeNo(), burnSub);
+                renderExecutor.submit(() -> runClaimed(o.getId(), o.getProjectId(), o.getEpisodeNo(),
+                        mixVoice, burnSub, plan.clips()));
+                started++;
+                log.info("[render] 定时推进认领任务 output={} project={} ep={}", o.getId(), o.getProjectId(), o.getEpisodeNo());
+            } catch (Exception e) {
+                /* 已经 claim 成功就必须收口，否则这行永远停在 rendering 等心跳回收 → 死循环重试 */
+                failOutput(o.getId(), o.getProjectId(), "无法恢复任务: " + e.getMessage());
+            }
+        }
+        return started;
     }
 
     /** 查询渲染进度（project.exportProgress / exportUrl；v59 起单条进度看 render-outputs） */
@@ -346,8 +417,13 @@ public class RenderService {
         }
         Path workDir;
         try {
+            /* [v283] 目录名加时间戳：任务被回收重跑时 outputId 不变，若沿用固定路径，
+               上一轮残留的 ffmpeg 子进程（JVM 被 kill 时子进程不会跟着死）会和这一轮
+               同时写同一批文件，产出损坏的成片且毫无报错。
+               加唯一后缀后每轮互不干扰，残留目录由 cleanupWorkDir / 存储回收兜底。 */
             workDir = Paths.get(uploadsDir).toAbsolutePath().normalize()
-                    .resolve("render").resolve(projectId + "_" + (episodeNo == null ? 0 : episodeNo) + "_" + outputId);
+                    .resolve("render").resolve(projectId + "_" + (episodeNo == null ? 0 : episodeNo) + "_" + outputId
+                            + "_" + System.currentTimeMillis());
             Files.createDirectories(workDir);
         } catch (Exception e) {
             failOutput(outputId, projectId, "无法创建工作目录: " + e.getMessage());
@@ -1021,6 +1097,42 @@ public class RenderService {
     }
 
     /** 渲染成功后的工作目录清理：仅保留已入库的成片文件，删除 seg_*.mp4、concat.txt、本地 final.mp4（失败时保留便于排查） */
+    /**
+     * [v283] 清理过期的渲染临时目录。
+     * <p>为什么需要：成功路径会调 {@link #cleanupWorkDir}，但任务失败、进程被杀、
+     * 或工作目录加了唯一后缀后残留的目录没人收，磁盘只涨不降（实测本地已积 46MB）。
+     * 按「最后修改时间超过 N 小时」判定，正在渲染的目录因为 ffmpeg 持续写入不会被误删。
+     *
+     * @return 清理掉的目录数
+     */
+    public int cleanStaleWorkDirs(int olderThanHours) {
+        Path root = Paths.get(uploadsDir).toAbsolutePath().normalize().resolve("render");
+        if (!Files.isDirectory(root)) {
+            return 0;
+        }
+        long threshold = System.currentTimeMillis() - olderThanHours * 3600_000L;
+        int removed = 0;
+        try (java.util.stream.Stream<Path> list = Files.list(root)) {
+            for (Path p : (Iterable<Path>) list::iterator) {
+                try {
+                    if (!Files.isDirectory(p)) {
+                        continue; // 兼容老版本直接落在 render/ 下的散文件，不动
+                    }
+                    if (Files.getLastModifiedTime(p).toMillis() > threshold) {
+                        continue;
+                    }
+                    cleanupWorkDir(p);
+                    removed++;
+                } catch (Exception e) {
+                    log.debug("[render] 清理临时目录跳过 {}: {}", p.getFileName(), e.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[render] 扫描渲染临时目录失败: {}", e.getMessage());
+        }
+        return removed;
+    }
+
     private void cleanupWorkDir(Path workDir) {
         if (workDir == null) {
             return;
