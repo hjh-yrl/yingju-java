@@ -443,6 +443,7 @@ public class AssistantToolService {
                 str(patch, "background"),
                 null,   // 🔴 loglineOriginal 禁止（用户原话，AI 永不写）
                 null,   // 🔴 backgroundOriginal 禁止
+                null,   // [v280] tags 暂不开放给助手：标签要影响 AI 判方向，由用户/AI 生成链写入
                 null);  // needScript 一期不开放
 
         Dtos.ProjectResp resp;

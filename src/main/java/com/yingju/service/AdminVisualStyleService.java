@@ -69,6 +69,8 @@ public class AdminVisualStyleService {
         s.setUserId(null);
         s.setScope("system");
         s.setName(name);
+        /* [v280] 分类：真人 / 3D / 2D，空串 = 未分类 */
+        s.setStyleCategory(VisualStyleService.normCategory(req.styleCategory()));
         s.setDefinition(req.definition() == null ? "" : req.definition().trim());
         s.setImageUrl(req.imageUrl() == null ? "" : req.imageUrl().trim());
         s.setSortNo(req.sortNo() == null ? maxSort() + 1 : req.sortNo());
@@ -91,6 +93,10 @@ public class AdminVisualStyleService {
         }
         s.setName(name);
         s.setDefinition(req.definition() == null ? "" : req.definition().trim());
+        /* [v280] 传了才改（null = 本次不动分类），避免老前端不带该字段时把分类清空 */
+        if (req.styleCategory() != null) {
+            s.setStyleCategory(VisualStyleService.normCategory(req.styleCategory()));
+        }
         if (req.imageUrl() != null) {
             s.setImageUrl(req.imageUrl().trim());
         }
@@ -243,7 +249,8 @@ public class AdminVisualStyleService {
     }
 
     private Dtos.VisualStyleDto toDto(VisualStyle s) {
-        return new Dtos.VisualStyleDto(s.getId(), s.getScope(), s.getName(),
+        return new Dtos.VisualStyleDto(s.getId(), s.getScope(),
+                s.getStyleCategory() == null ? "" : s.getStyleCategory(), s.getName(),
                 s.getDefinition() == null ? "" : s.getDefinition(),
                 s.getImageUrl() == null ? "" : s.getImageUrl(),
                 s.getSortNo(),

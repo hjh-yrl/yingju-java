@@ -56,5 +56,8 @@ public class Asset {
     /** [v219c] 音色特征描述（如「低厚温润、带细碎颗粒感的中年男声」）：
      *  官方指南指出「补音色描述」是提升音色还原度最有效的手段，有值时拼进视频提示词 */
     private String voiceDesc;
+    /** [v274] 跨项目复用溯源：这份资产是拷贝自哪个资产 / 哪个项目（原生资产为 null） */
+    private String sourceAssetId;
+    private String sourceProjectId;
     private Date createdAt;
 }

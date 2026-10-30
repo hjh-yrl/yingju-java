@@ -215,6 +215,8 @@ public final class Mappers {
                    ⚠️ 老数据（V18 迁移前）original 列为空时回落到合并值，前端至少不显示空白。 */
                 nz(p.getLoglineOriginal()).isBlank() ? nz(p.getLogline()) : nz(p.getLoglineOriginal()),
                 nz(p.getBackgroundOriginal()).isBlank() ? nz(p.getBackground()) : nz(p.getBackgroundOriginal()),
+                /* [v280] 剧本标签：列是 json，解析失败一律空列表（标签脏了不该让整个项目打不开） */
+                com.yingju.util.ScriptTags.fromJson(OM, p.getTags()),
                 sceneCount,   /* [v162-2] 已生成幕数（前端选项目判据） */
                 /* [v181] 分镜总数：卡片「分镜」节点判据（列表接口 storyboards JSON 恒空） */
                 progress == null ? 0 : progress.shotCount,

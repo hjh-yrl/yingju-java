@@ -9,27 +9,39 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yingju.common.ApiException;
 import com.yingju.dto.Dtos;
 import com.yingju.entity.ApiCallLog;
+import com.yingju.entity.BillingConfig;
 import com.yingju.entity.Episode;
+import com.yingju.entity.PointsTransaction;
 import com.yingju.entity.Project;
 import com.yingju.entity.Scene;
 import com.yingju.entity.Script;
 import com.yingju.entity.Shot;
+import com.yingju.entity.User;
 import com.yingju.mapper.ApiCallLogMapper;
+import com.yingju.mapper.BillingConfigMapper;
 import com.yingju.mapper.EpisodeMapper;
+import com.yingju.mapper.PointsTransactionMapper;
 import com.yingju.mapper.SceneMapper;
 import com.yingju.mapper.ScriptMapper;
 import com.yingju.mapper.ShotMapper;
+import com.yingju.mapper.UserMapper;
 import com.yingju.security.LoginUser;
 import com.yingju.util.DocxTemplate;
 import com.yingju.util.Secure;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayInputStream;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -47,20 +59,25 @@ import java.util.zip.ZipInputStream;
 @Slf4j
 public class ScriptImportService {
 
-    private static final Pattern RE_EP = Pattern.compile("^\\s*(?:第\\s*(\\d+)\\s*集|EP\\s*(\\d+)|Episode\\s*(\\d+))\\s*[：:]?\\s*(.*)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern RE_SCENE = Pattern.compile("^\\s*(?:场景|Scene)\\s*[：:]\\s*(.+)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern RE_CHARS = Pattern.compile("^\\s*人物\\s*[：:]\\s*(.+)$");
-    private static final Pattern RE_PROPS = Pattern.compile("^\\s*道具\\s*[：:]\\s*(.+)$");
+    /* [v276] 这几个 Pattern 改为包内可见：AI 路径要复用同一套行级口径回填正文
+       （`parseSceneBlock`），各写一份正则必然漂移 —— 表现为「正则导入有旁白配音、AI 导入没有」。 */
+    static final Pattern RE_EP = Pattern.compile("^\\s*(?:第\\s*(\\d+)\\s*集|EP\\s*(\\d+)|Episode\\s*(\\d+))\\s*[：:]?\\s*(.*)$", Pattern.CASE_INSENSITIVE);
+    static final Pattern RE_SCENE = Pattern.compile("^\\s*(?:场景|Scene)\\s*[：:]\\s*(.+)$", Pattern.CASE_INSENSITIVE);
+    static final Pattern RE_CHARS = Pattern.compile("^\\s*人物\\s*[：:]\\s*(.+)$");
+    static final Pattern RE_PROPS = Pattern.compile("^\\s*道具\\s*[：:]\\s*(.+)$");
     // [v133g] 添加「系统提示音」等常见剧本括号标注；再加一个宽松兜底：任意（xxx）格式未命中特定关键词也当旁白
-    private static final Pattern RE_NARR = Pattern.compile("^\\s*[（(]\\s*(?:旁白|画外音|OS|VO|系统提示音|系统提示|内心独白|独白)\\s*[)）]\\s*(.+)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern RE_NARR_FALLBACK = Pattern.compile("^\\s*[（(]\\s*([^)）]+)\\s*[)）]\\s*(.+)$", Pattern.CASE_INSENSITIVE);
+    static final Pattern RE_NARR = Pattern.compile("^\\s*[（(]\\s*(?:旁白|画外音|OS|VO|系统提示音|系统提示|内心独白|独白)\\s*[)）]\\s*(.+)$", Pattern.CASE_INSENSITIVE);
+    static final Pattern RE_NARR_FALLBACK = Pattern.compile("^\\s*[（(]\\s*([^)）]+)\\s*[)）]\\s*(.+)$", Pattern.CASE_INSENSITIVE);
     /** 旁白兜底需排除的元标注（注/备注/说明 等） */
-    private static final Pattern RE_NARR_SKIP_KEY = Pattern.compile("^(?:注|备注|说明|提示|Tips?|Note)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern RE_DLG = Pattern.compile("^\\s*(?!场景|Scene|人物|道具|第)([^：:]{1,20})\\s*[：:]\\s*(.+)$");
+    static final Pattern RE_NARR_SKIP_KEY = Pattern.compile("^(?:注|备注|说明|提示|Tips?|Note)$", Pattern.CASE_INSENSITIVE);
+    static final Pattern RE_DLG = Pattern.compile("^\\s*(?!场景|Scene|人物|道具|第)([^：:]{1,20})\\s*[：:]\\s*(.+)$");
     /** 行含 场景/人物/道具 时不被误判为分集行 */
-    private static final Pattern RE_EP_SKIP = Pattern.compile("场景|人物|道具");
+    static final Pattern RE_EP_SKIP = Pattern.compile("场景|人物|道具");
     /** [v133g] 元标注行（以 | 开头，如 |（注：...）），跳过不解析 */
-    private static final Pattern RE_META = Pattern.compile("^\\s*\\|");
+    static final Pattern RE_META = Pattern.compile("^\\s*\\|");
+
+    /** [v279] 粘贴导入的字数上限：与「文件 ≤5MB」分开算 —— 文字看字数，文件看体积 */
+    private static final int MAX_TEXT_CHARS = 200_000;
 
     private final ProjectService projectService;
     private final EpisodeMapper episodeMapper;
@@ -69,12 +86,22 @@ public class ScriptImportService {
     private final ScriptMapper scriptMapper;
     private final ApiCallLogMapper apiCallLogMapper;
     private final AssetGenService assetGenService;
+    private final ScriptAiParser scriptAiParser;
+    /* [v275] AI 识别按 token 计费：与「剧本生成」共用同一套计费口径（billing_configs + 原子扣费 + 流水） */
+    private final BillingConfigMapper billingConfigMapper;
+    private final UserMapper userMapper;
+    private final PointsTransactionMapper pointsTransactionMapper;
+    /* [v277] 识别结果缓存：同一项目 + 同一份原文重复识别直接复用，**不再扣费**
+       （用户真实踩过：识别慢/超时 → 重试三次 → 被扣三次钱，结果一次都没落库） */
+    private final JdbcTemplate jdbc;
     private final ObjectMapper om;
 
     public ScriptImportService(ProjectService projectService, EpisodeMapper episodeMapper,
                                SceneMapper sceneMapper, ShotMapper shotMapper, ScriptMapper scriptMapper,
                                ApiCallLogMapper apiCallLogMapper, AssetGenService assetGenService,
-                               ObjectMapper om) {
+                               ScriptAiParser scriptAiParser, BillingConfigMapper billingConfigMapper,
+                               UserMapper userMapper, PointsTransactionMapper pointsTransactionMapper,
+                               JdbcTemplate jdbc, ObjectMapper om) {
         this.projectService = projectService;
         this.episodeMapper = episodeMapper;
         this.sceneMapper = sceneMapper;
@@ -82,6 +109,11 @@ public class ScriptImportService {
         this.scriptMapper = scriptMapper;
         this.apiCallLogMapper = apiCallLogMapper;
         this.assetGenService = assetGenService;
+        this.scriptAiParser = scriptAiParser;
+        this.billingConfigMapper = billingConfigMapper;
+        this.userMapper = userMapper;
+        this.pointsTransactionMapper = pointsTransactionMapper;
+        this.jdbc = jdbc;
         this.om = om;
     }
 
@@ -105,33 +137,9 @@ public class ScriptImportService {
      */
     public Dtos.ScriptImportResp importFile(LoginUser user, String projectId, String fname, byte[] data,
                                             boolean autoAssets) {
-        if (projectId == null || projectId.isBlank()) {
-            throw ApiException.badRequest("缺少 project_id");
-        }
-        if (fname == null || !fname.toLowerCase(Locale.ROOT).matches(".*\\.(docx|md|txt)$")) {
-            throw ApiException.badRequest("仅支持 .docx / .md / .txt 格式");
-        }
-        if (data == null || data.length == 0) {
-            throw ApiException.badRequest("缺少上传文件");
-        }
-        if (data.length > 5 * 1024 * 1024) {
-            throw ApiException.badRequest("文件大小超过 5MB 限制");
-        }
+        checkUpload(projectId, fname, data);
         Project project = projectService.requireOwned(projectId, user);
-        String lower = fname.toLowerCase(Locale.ROOT);
-        String raw;
-        try {
-            if (lower.endsWith(".docx")) {
-                raw = extractDocxText(data);
-            } else {
-                raw = new String(data, java.nio.charset.StandardCharsets.UTF_8);
-            }
-        } catch (Exception e) {
-            throw ApiException.badRequest("文件解析失败：" + e.getMessage());
-        }
-        if (raw == null || raw.trim().isEmpty()) {
-            throw ApiException.badRequest("未能从文件中解析出文本内容");
-        }
+        String raw = extractText(fname, data);
         Parsed parsed = parse(raw);
         if (parsed.episodes.isEmpty()) {
             String first = parsed.errors.isEmpty() ? "" : parsed.errors.get(0).text;
@@ -141,6 +149,612 @@ public class ScriptImportService {
         }
         return persistParsed(user, projectId, parsed, "file-upload", fname,
                 buildSnapshot(project.getName(), fname, parsed.episodes), autoAssets);
+    }
+
+    /* ---------------- [v275] 两段式导入：先识别预览，再确认落库 ----------------
+       设计要点（为什么不是「一个接口带 preview 开关」）：
+       1. **不落库就绝不碰库**：预览只读文件、只调模型，一个字节都不写 —— 用户在预览里看到
+          「识别成 3 集 12 幕」觉得不对，直接关掉即可，现有剧本毫发无损；
+       2. **无服务端会话**：确认时前端把预览返回的 body 原样交回，后端不缓存、
+          不依赖单实例，服务重启或多实例部署都不会出现「预览失效」；
+       3. **落库仍是同一条链**：commit 把 body 还原成 Parsed 后调 persistParsed，
+          episodes/scenes/快照/资产潜发**全部复用**，不存在第二套写库逻辑。 */
+
+    /**
+     * 识别预览：正则优先，正则明显失败才用大模型理解。
+     *
+     * <p>判定「正则是否够用」的口径见 {@link #judgeQuality}：**未分类行占比 < 5% 且有集有幕**才算好。
+     * 这一步既是成本闸门也是计费闸门 —— 按模板写的剧本永远走正则（零 token、零积分、结果与历史一致），
+     * 只有自由格式的剧本才会真的去调模型并计费。
+     *
+     * <p><b>计费口径</b>（与剧本生成同一套）：预估 token 先原子预扣 → 按真实 token 结算多退少补；
+     * AI 没帮上忙（调用失败 / 结果不比正则好）**全额退款**，一分不收 ——
+     * 只有「真的被采用」才收费，用户不会为一次白跑的模型付费。
+     */
+    public Dtos.ScriptPreviewResp preview(LoginUser user, String projectId, String fname, byte[] data) {
+        checkUpload(projectId, fname, data);
+        projectService.requireOwned(projectId, user);
+        String raw = extractText(fname, data);
+        return previewRaw(user, projectId, raw);
+    }
+
+    /**
+     * [v279] 粘贴文字导入：没有文件，直接把文本框里的内容当原文，走**同一条**识别链。
+     *
+     * <p>为什么不给 preview 塞个「text 参数」了事：预检口径不一样 ——
+     * 文件看体积（≤5MB），文字看字数（≤20 万字）。混在一个入口里必然有一种判错
+     * （20 万字纯文本只有 ~600KB，按文件口径放行会把一次几万 token 的识别放进去；
+     * 反过来 5MB 的图片版 docx 提取出来可能只有几百字，按字数口径又拦不住）。
+     *
+     * @param text       粘贴的剧本原文
+     * @param sourceName 落库时的来源名（空则用「粘贴文本」）
+     */
+    public Dtos.ScriptPreviewResp previewText(LoginUser user, String projectId, String text) {
+        if (text == null || text.isBlank()) {
+            throw ApiException.badRequest("粘贴的内容是空的");
+        }
+        projectService.requireOwned(projectId, user);
+        if (text.length() > MAX_TEXT_CHARS) {
+            throw ApiException.badRequest("粘贴的内容太长（" + text.length() + " 字），"
+                    + "超过 " + MAX_TEXT_CHARS + " 字上限，请分成多份分别导入");
+        }
+        return previewRaw(user, projectId, text);
+    }
+
+    /** 识别预览主体：文件路径与粘贴路径共用（只有一个真相，没有第二套识别逻辑） */
+    private Dtos.ScriptPreviewResp previewRaw(LoginUser user, String projectId, String raw) {
+        Parsed regexParsed = parse(raw);
+        Quality qr = judgeQuality(regexParsed, raw);
+        Parsed best = regexParsed;
+        String engine = "regex";
+        String aiNote = "";
+        List<String> warnings = new ArrayList<>();
+        int aiTokens = 0;
+        int aiCredits = 0;
+        int balance = currentBalance(user.id());
+
+        if (!qr.good()) {
+            /* [v277] 同一项目 + 同一份原文 → 复用上次的 AI 识别结果：秒回、且**不再扣费**。
+               只缓存「AI 结果真的被采用」的那一次；命中即视为已付过费。
+               （用户真实踩过：识别慢 → 反复重试 → 每次都被预扣+结算，一分钱没少收） */
+            String rawHash = md5(raw);
+            Dtos.ScriptBodyDto hit = cacheLookup(projectId, rawHash);
+            if (hit != null) {
+                Parsed cp = fromBody(hit);
+                if (!cp.episodes.isEmpty()) {
+                    best = cp;
+                    engine = "ai";
+                    qr = judgeQuality(cp, raw);
+                    aiNote = "这份剧本在本项目已经识别过，直接复用了上次的结果（本次不重复计费）。";
+                }
+            }
+            if (best == regexParsed) {
+            BillingConfig rule = billingRule();
+            BigDecimal mul = rule == null || rule.getTokenMultiplier() == null
+                    ? new BigDecimal("1.2") : rule.getTokenMultiplier();
+            BigDecimal t2c = rule == null || rule.getTokenToCredit() == null
+                    ? new BigDecimal("0.001") : rule.getTokenToCredit();
+            /* 预估预扣：中文 1 字 ≈ 1 token，输出 JSON 与输入同量级 → 按 2 倍字数估。
+               预扣不是目的，真正的目的是「余额不够就别白跑一次模型」；最终按真实 token 结算。 */
+            int estCost = roundCost(estimateTokens(raw.length()), mul, t2c);
+            deductOrThrow(user.id(), estCost);
+
+            long t0 = System.currentTimeMillis();
+            ScriptAiParser.AiOutcome outcome;
+            try {
+                outcome = scriptAiParser.parse(raw, user.id());
+            } catch (RuntimeException e) {
+                /* 兜底：本类对 parse 的约定是「失败返回 null」，但预扣已经发生，
+                   任何意外异常都必须先把钱退回去，再把异常抛给上层 —— 否则就是「点了没结果还扣钱」 */
+                refundAll(user.id(), projectId, estCost, "剧本识别异常");
+                throw e;
+            }
+            int durationMs = (int) Math.max(1, System.currentTimeMillis() - t0);
+            aiTokens = outcome == null ? 0 : Math.max(0, outcome.tokens());
+            int truncated = scriptAiParser.lastTruncatedChars();
+            if (truncated > 0) {
+                warnings.add("剧本较长（约 " + raw.length() + " 字），本次只识别了前 "
+                        + (raw.length() - truncated) + " 字，剩余 " + truncated
+                        + " 字未纳入。如需完整导入，请把剧本拆成多份分别导入。");
+            }
+
+            boolean used = false;
+            Quality qa = null;
+            if (outcome != null) {
+                qa = judgeQuality(outcome.parsed(), raw);
+                used = qa.betterThan(qr);
+            }
+            if (outcome == null) {
+                balance = refundAll(user.id(), projectId, estCost, "剧本智能识别未取得可用结果");
+                aiNote = "规则识别只认出 " + qr.summary() + "，也尝试了大模型理解但没拿到可用结果，"
+                        + "下面仍是规则识别的结果（本次智能识别未收费）。";
+            } else if (used) {
+                int realCost = outcome.simulated() ? 0 : roundCost(aiTokens, mul, t2c);
+                balance = settle(user.id(), projectId, estCost, realCost, aiTokens, outcome, durationMs);
+                aiCredits = realCost;
+                best = outcome.parsed();
+                engine = "ai";
+                aiNote = "规则识别只认出 " + qr.summary() + "，已改用大模型理解剧本（识别出 "
+                        + qa.summary() + "）。";
+                /* [v277] 只有「AI 结果真的被采用」才写缓存 —— 缓存写成功与否绝不影响本次返回 */
+                cacheStore(projectId, rawHash, best, aiTokens);
+            } else {
+                balance = refundAll(user.id(), projectId, estCost, "大模型结果未优于规则识别");
+                aiNote = "大模型识别结果（" + qa.summary() + "）不比规则识别（" + qr.summary()
+                        + "）更完整，已沿用规则识别（本次智能识别未收费）。";
+            }
+            }
+        }
+
+        if (best.episodes.isEmpty()) {
+            String first = best.errors.isEmpty() ? "" : best.errors.get(0).text;
+            throw ApiException.badRequest("没能识别出任何分集内容。"
+                    + (aiNote.isEmpty() ? "" : aiNote + " ")
+                    + "请检查文件是否为空或不是剧本文本"
+                    + (first.isEmpty() ? "" : "（首个未能理解的内容片段：" + slice(first, 30) + "）"));
+        }
+        Quality q = judgeQuality(best, raw);
+        List<Dtos.ImportError> errors = new ArrayList<>();
+        for (int i = 0; i < Math.min(50, best.errors.size()); i++) {
+            Err e = best.errors.get(i);
+            errors.add(new Dtos.ImportError(e.line, e.reason));
+        }
+        return new Dtos.ScriptPreviewResp(engine, aiNote, best.episodes.size(), q.scenes, q.dialogues,
+                q.chars, q.props, q.unclassified, q.lines, errors, warnings, aiTokens, aiCredits,
+                balance, toBody(best));
+    }
+
+    /**
+     * 确认导入：把预览返回的结构落库。
+     *
+     * <p>{@code body} 来自前端原样交回的预览结果，因此**必须当成不可信输入**校验
+     * （集数/幕数/名字长度/对白条数全部截断），否则前端一个手改就能往库里塞 500 幕。
+     * dn/io（日/夜、内/外）不接受前端传入，一律按 content 重新推断 ——
+     * 这两个值会直接影响分镜生成与环境图，不能让前端伪造。
+     */
+    public Dtos.ScriptImportResp commit(LoginUser user, Dtos.ScriptCommitReq req) {
+        if (req == null) {
+            throw ApiException.badRequest("缺少请求体");
+        }
+        String projectId = req.projectId();
+        if (projectId == null || projectId.isBlank()) {
+            throw ApiException.badRequest("缺少 projectId");
+        }
+        Project project = projectService.requireOwned(projectId, user);
+        Parsed parsed = fromBody(req.body());
+        if (parsed.episodes.isEmpty()) {
+            throw ApiException.badRequest("没有可导入的内容");
+        }
+        String sourceName = req.sourceName() == null || req.sourceName().isBlank()
+                ? "剧本导入" : req.sourceName();
+        boolean ai = "ai".equalsIgnoreCase(req.engine());
+        boolean autoAssets = req.autoAssets() == null || req.autoAssets();
+        return persistParsed(user, projectId, parsed, ai ? "ai-import" : "file-upload", sourceName,
+                buildSnapshot(project.getName(), sourceName, parsed.episodes), autoAssets);
+    }
+
+    /* ---------------- [v275] 预览/确认的辅助实现 ---------------- */
+
+    /* ---------------- [v275] AI 识别计费（口径与剧本生成一致） ----------------
+       铁律（踩过的坑，别改回「读旧值再写回」）：
+       1. 扣费/退款**必须**是 `credits = credits ± N` 原子运算 + `ge(credits, N)` 判定；
+          0 行 = 余额不足。写成「读旧值 → 算新值 → 整值写回」在并发下会把别人的扣费抹掉。
+       2. 扣/退之后**必须回读**余额，流水里的 balance_after 只能用回读值，不能用估算值。
+       3. 退款方法**永不抛异常**：它已经在错误处理路径上，抛出会把「已退款」的提示变成 500。
+       4. **余额没回补就别写退款流水** —— 否则账上有退款记录、钱却没回来，对账永远平不了。 */
+
+    /** 计费规则：优先脚本智能识别自己的行，没有就退回剧本行（V42 迁移保证这行存在） */
+    private BillingConfig billingRule() {
+        BillingConfig r = billingConfigMapper.selectById("script_import");
+        return r != null ? r : billingConfigMapper.selectById("script");
+    }
+
+    /* ---------------- [v277] 识别结果缓存 ----------------
+       目的只有一个：**同一份剧本重复识别不该重复收费**。
+       识别一次要几十秒，用户等不及会重试、会刷新、会关掉重开；
+       不缓存的话每一次重试都是一次真实计费，而用户手里可能一次结果都没拿到。 */
+
+    /** 原文指纹（md5 十六进制）：缓存键的一半，另一半是 projectId */
+    private static String md5(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(32);
+            for (byte b : d) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 命中返回上次的 body；未命中/读失败一律返回 null（缓存故障绝不能挡住导入） */
+    private Dtos.ScriptBodyDto cacheLookup(String projectId, String hash) {
+        if (hash == null || hash.isEmpty()) {
+            return null;
+        }
+        try {
+            List<String> rows = jdbc.queryForList(
+                    "SELECT body_json FROM script_parse_cache WHERE project_id = ? AND file_hash = ?"
+                            + " ORDER BY created_at DESC LIMIT 1", String.class, projectId, hash);
+            if (rows.isEmpty() || rows.get(0) == null) {
+                return null;
+            }
+            return om.readValue(rows.get(0), Dtos.ScriptBodyDto.class);
+        } catch (Exception e) {
+            log.warn("[script-import] 读识别缓存失败（忽略，继续走识别）project={} err={}",
+                    projectId, e.toString());
+            return null;
+        }
+    }
+
+    /** 写缓存：同一 (项目, 指纹) 只留一行，写失败只记日志 */
+    private void cacheStore(String projectId, String hash, Parsed parsed, int tokens) {
+        if (hash == null || hash.isEmpty()) {
+            return;
+        }
+        try {
+            String json = om.writeValueAsString(toBody(parsed));
+            jdbc.update("DELETE FROM script_parse_cache WHERE project_id = ? AND file_hash = ?",
+                    projectId, hash);
+            jdbc.update("INSERT INTO script_parse_cache (id, project_id, file_hash, engine,"
+                            + " body_json, tokens, created_at) VALUES (?,?,?,?,?,?,?)",
+                    UUID.randomUUID().toString(), projectId, hash, "ai", json, tokens,
+                    new java.sql.Timestamp(System.currentTimeMillis()));
+        } catch (Exception e) {
+            log.warn("[script-import] 写识别缓存失败（忽略）project={} err={}",
+                    projectId, e.toString());
+        }
+    }
+
+    /** 预扣用的 token 估算：中文 1 字 ≈ 1 token，进出同量级 → 2 倍字数，夹在 [2000, 12w] */
+    private static int estimateTokens(int chars) {
+        long v = Math.max(2000L, (long) chars * 2L);
+        return (int) Math.min(120_000L, v);
+    }
+
+    private static int roundCost(int tokens, BigDecimal mul, BigDecimal t2c) {
+        BigDecimal cost = BigDecimal.valueOf(tokens).multiply(mul).multiply(t2c)
+                .setScale(0, RoundingMode.HALF_UP);
+        return Math.max(1, cost.intValue());
+    }
+
+    private int currentBalance(String userId) {
+        User u = userMapper.selectById(userId);
+        return u == null || u.getCredits() == null ? 0 : u.getCredits();
+    }
+
+    /** 原子预扣；0 行 = 余额不足（不是「冲突」，别报成可重试的错） */
+    private void deductOrThrow(String userId, int cost) {
+        if (cost <= 0) {
+            return;
+        }
+        int n = userMapper.update(null, new LambdaUpdateWrapper<User>()
+                .setSql("credits = credits - " + cost)
+                .eq(User::getId, userId)
+                .ge(User::getCredits, cost));
+        if (n == 0) {
+            throw ApiException.badRequest("积分不足（本次智能识别约需 " + cost + " 积分），请先充值。"
+                    + "提示：按模板格式写的剧本走规则识别，不消耗积分。");
+        }
+    }
+
+    /** 全额退款 + refund 流水 + failed 调用日志；返回退款后的真实余额。**永不抛异常。** */
+    private int refundAll(String userId, String projectId, int estCost, String reason) {
+        int balance = currentBalance(userId);
+        try {
+            int n = userMapper.update(null, new LambdaUpdateWrapper<User>()
+                    .setSql("credits = credits + " + estCost)
+                    .eq(User::getId, userId));
+            if (n == 0) {
+                /* 用户行都不存在时不能写流水（钱没回去却留了记录，对账会平不了） */
+                log.error("[v275] 🔴 剧本识别退款未命中用户行，未写流水 user={} cost={}", userId, estCost);
+                return balance;
+            }
+            balance = currentBalance(userId);
+            writePointsTx(userId, projectId, "refund", estCost, balance, "剧本智能识别-退款",
+                    reason, 0);
+            writeCallLog(userId, "", "", 0, 0, 0, "failed", reason);
+        } catch (Exception e) {
+            log.error("[v275] 🔴 剧本识别退款未回补积分，需人工核对 user={} cost={} err={}",
+                    userId, estCost, e.toString());
+        }
+        return balance;
+    }
+
+    /** 真实用量结算（多退少补）+ consume 流水 + success 调用日志；返回结算后真实余额。 */
+    private int settle(String userId, String projectId, int estCost, int realCost, int tokens,
+                       ScriptAiParser.AiOutcome outcome, int durationMs) {
+        int balance = currentBalance(userId);
+        try {
+            int delta = estCost - realCost;
+            if (delta > 0) {
+                userMapper.update(null, new LambdaUpdateWrapper<User>()
+                        .setSql("credits = credits + " + delta)
+                        .eq(User::getId, userId));
+            } else if (delta < 0) {
+                int need = -delta;
+                int paid = userMapper.update(null, new LambdaUpdateWrapper<User>()
+                        .setSql("credits = credits - " + need)
+                        .eq(User::getId, userId)
+                        .ge(User::getCredits, need));
+                if (paid == 0) {
+                    /* 不赊账：算力已经真实消耗，不可能回滚产物，扣到 0 为止 */
+                    userMapper.update(null, new LambdaUpdateWrapper<User>()
+                            .setSql("credits = 0")
+                            .eq(User::getId, userId));
+                    log.warn("[v275] 剧本识别结算补扣余额不足，已扣至 0 user={} need={}", userId, need);
+                }
+            }
+            balance = currentBalance(userId);
+            String provider = outcome.providerName() == null ? "" : outcome.providerName();
+            String model = outcome.modelName() == null ? "" : outcome.modelName();
+            writePointsTx(userId, projectId, "consume", realCost, balance, "剧本智能识别",
+                    model + (outcome.simulated() ? "（演示）" : ""), tokens);
+            writeCallLog(userId, provider, model, tokens, realCost, durationMs, "success", null);
+        } catch (Exception e) {
+            log.error("[v275] 🔴 剧本识别结算失败，账目需人工核对 user={} est={} real={} err={}",
+                    userId, estCost, realCost, e.toString());
+        }
+        return balance;
+    }
+
+    private void writePointsTx(String userId, String projectId, String type, int credits,
+                               int balanceAfter, String nodeName, String modelName, int tokens) {
+        try {
+            PointsTransaction tx = new PointsTransaction();
+            tx.setId(Secure.uuid());
+            tx.setUserId(userId);
+            tx.setType(type);
+            tx.setCredits(BigDecimal.valueOf(credits));
+            tx.setBalanceAfter(BigDecimal.valueOf(balanceAfter));
+            tx.setProjectId(projectId);
+            tx.setNodeName(nodeName);
+            tx.setModelName(modelName);
+            tx.setTokens(tokens);
+            tx.setStatus("success");
+            tx.setCreatedAt(new Date());
+            pointsTransactionMapper.insert(tx);
+        } catch (Exception e) {
+            log.error("[v275] 剧本识别积分流水写入失败 user={} type={} credits={} err={}", userId, type,
+                    credits, e.toString());
+        }
+    }
+
+    private void writeCallLog(String userId, String providerName, String modelName, int tokens,
+                              int credits, int durationMs, String status, String error) {
+        try {
+            ApiCallLog l = new ApiCallLog();
+            l.setId(Secure.uuid());
+            l.setUserId(userId);
+            l.setNodeId("script_import");
+            l.setNodeName("剧本智能识别");
+            l.setProviderName(providerName);
+            l.setModelName(modelName);
+            l.setStatus(status);
+            l.setDuration(durationMs);
+            l.setTokens(tokens);
+            l.setCredits(BigDecimal.valueOf(credits));
+            l.setRetryCount(0);
+            l.setError(error);
+            l.setCreatedAt(new Date());
+            apiCallLogMapper.insert(l);
+        } catch (Exception e) {
+            log.error("[v275] 剧本识别调用日志写入失败 user={} err={}", userId, e.toString());
+        }
+    }
+
+    /** 上传前置校验（旧 importFile 与新 preview 共用，保证两条入口的报错文案与接受格式一致） */
+    private void checkUpload(String projectId, String fname, byte[] data) {
+        if (projectId == null || projectId.isBlank()) {
+            throw ApiException.badRequest("缺少 project_id");
+        }
+        /* 只支持 .docx / .md / .txt + 粘贴文字。PDF 明确不做（用户 2026-10-29 拍板「不用支持PDF」）：
+           PDF 里有一半是扫描件，抽不出文字；能抽的那些，让用户另存为 .docx 或直接粘贴更快。 */
+        if (fname == null || !fname.toLowerCase(Locale.ROOT).matches(".*\\.(docx|md|txt)$")) {
+            throw ApiException.badRequest("仅支持 .docx / .md / .txt 格式，也可以直接粘贴剧本文字");
+        }
+        if (data == null || data.length == 0) {
+            throw ApiException.badRequest("缺少上传文件");
+        }
+        if (data.length > 5 * 1024 * 1024) {
+            throw ApiException.badRequest("文件大小超过 5MB 限制");
+        }
+    }
+
+    /** 抽纯文本（docx 走 zip 内 document.xml，其余按文本编码解码） */
+    private String extractText(String fname, byte[] data) {
+        String lower = fname.toLowerCase(Locale.ROOT);
+        String raw;
+        try {
+            if (lower.endsWith(".docx")) {
+                raw = extractDocxText(data);
+            } else {
+                raw = decodeText(data);
+            }
+        } catch (ApiException e) {
+            throw e;
+        } catch (Exception e) {
+            throw ApiException.badRequest("文件解析失败：" + e.getMessage());
+        }
+        if (raw == null || raw.trim().isEmpty()) {
+            throw ApiException.badRequest("未能从文件中解析出文本内容，也可以直接把剧本文字粘贴进来导入");
+        }
+        return raw;
+    }
+
+    /**
+     * [v279] 文本文件解码：先按 UTF-8 **严格**解码，失败再按 GBK。
+     *
+     * <p>踩过的坑（中文场景高频）：Windows 记事本默认存 ANSI(GBK)，直接按 UTF-8 读会得到一串
+     * 「锟斤拷」——识别结果为空，用户却以为「导入功能坏了」。严格解码能把这种情况分开
+     * （UTF-8 解码器遇到非法字节序列会抛，而 GBK 对任意字节都能解出东西，所以顺序必须是 UTF-8 优先）。
+     */
+    private static String decodeText(byte[] data) {
+        String s;
+        try {
+            java.nio.charset.CharsetDecoder dec = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+            s = dec.decode(java.nio.ByteBuffer.wrap(data)).toString();
+        } catch (Exception notUtf8) {
+            try {
+                s = new String(data, java.nio.charset.Charset.forName("GBK"));
+            } catch (Exception e) {
+                s = new String(data, java.nio.charset.StandardCharsets.UTF_8);
+            }
+        }
+        /* 去掉 BOM：否则第一行会带不可见字符，导致「第1集」匹配不上正则 */
+        return s.startsWith("\uFEFF") ? s.substring(1) : s;
+    }
+
+    /** 识别质量：正则到底「够不够用」的量化口径，也是决定要不要花钱调模型的闸门。
+     *
+     *  <p>为什么用「未分类行占比」当主判据：正则的失败模式很集中 ——
+     *  自由格式剧本里除碰巧符合格式的几行外，其余全部落进未分类。
+     *  所以「有集、有幕、未分类极少」三条同时成立，才认定正则吃下了这份剧本。
+     *
+     *  <p>score 用于正则与 AI 结果二选一：宁可留正则（确定性优先），
+     *  只在 AI 明显更完整（多出幕或对白）时才换成 AI。 */
+    private static Quality judgeQuality(Parsed p, String raw) {
+        int eps = p.episodes.size();
+        int scenes = 0;
+        int dialogues = 0;
+        int unclassified = p.errors.size();
+        java.util.Set<String> chars = new java.util.LinkedHashSet<>();
+        java.util.Set<String> props = new java.util.LinkedHashSet<>();
+        for (ImportedEpisode e : p.episodes) {
+            scenes += e.scenes.size();
+            for (ImportedScene s : e.scenes) {
+                dialogues += s.dialogues.size();
+                chars.addAll(s.chars);
+                props.addAll(s.props);
+            }
+        }
+        int lines = 0;
+        for (String l : raw.split("\\r?\\n")) {
+            if (!l.isBlank()) {
+                lines++;
+            }
+        }
+        return new Quality(eps, scenes, dialogues, unclassified, chars.size(), props.size(), lines);
+    }
+
+    private record Quality(int eps, int scenes, int dialogues, int unclassified, int chars, int props,
+                           int lines) {
+        boolean good() {
+            if (eps < 1 || scenes < 1) {
+                return false;
+            }
+            /* 每集至少一幕：集数比幕数还多说明只认出了集标题、内容全丢 */
+            if (scenes < eps) {
+                return false;
+            }
+            return lines > 0 && (long) unclassified * 100L <= (long) lines * 5L;
+        }
+
+        long score() {
+            return (long) eps * 100L + (long) scenes * 10L + dialogues - (long) unclassified * 3L;
+        }
+
+        boolean betterThan(Quality o) {
+            return score() > o.score();
+        }
+
+        String summary() {
+            return eps + " 集 / " + scenes + " 幕 / " + dialogues + " 条对白";
+        }
+    }
+
+    /** Parsed → 对前端的结构（PreviewResp 与 commit 契约同构） */
+    private static Dtos.ScriptBodyDto toBody(Parsed p) {
+        List<Dtos.ScriptEpDto> eps = new ArrayList<>();
+        for (ImportedEpisode e : p.episodes) {
+            List<Dtos.ScriptSceneDto> scs = new ArrayList<>();
+            for (ImportedScene s : e.scenes) {
+                List<Dtos.ScriptDialogueDto> dlg = new ArrayList<>();
+                for (Pair pr : s.dialogues) {
+                    dlg.add(new Dtos.ScriptDialogueDto(pr.speaker(), pr.line()));
+                }
+                scs.add(new Dtos.ScriptSceneDto(s.title, s.content, new ArrayList<>(s.chars),
+                        new ArrayList<>(s.props), dlg));
+            }
+            eps.add(new Dtos.ScriptEpDto(e.episodeNo, e.title, scs));
+        }
+        return new Dtos.ScriptBodyDto(eps, com.yingju.util.ScriptTags.normalize(p.tags));
+    }
+
+    /** 前端交回的结构 → Parsed（**不可信输入**：全部截断 + 重编号 + dn/io 重新推断） */
+    private static Parsed fromBody(Dtos.ScriptBodyDto body) {
+        if (body == null || body.episodes() == null || body.episodes().isEmpty()) {
+            throw ApiException.badRequest("缺少解析结果（body.episodes 为空）");
+        }
+        if (body.episodes().size() > 300) {
+            throw ApiException.badRequest("集数超过 300，请拆分后导入");
+        }
+        List<ImportedEpisode> eps = new ArrayList<>();
+        int lastNo = 0;
+        for (Dtos.ScriptEpDto e : body.episodes()) {
+            if (e == null) {
+                continue;
+            }
+            lastNo = (e.episodeNo() == null || e.episodeNo() <= 0) ? lastNo + 1 : e.episodeNo();
+            String epTitle = e.title() == null || e.title().isBlank()
+                    ? "第" + lastNo + "集" : slice(e.title().trim(), 40);
+            List<ImportedScene> scs = new ArrayList<>();
+            if (e.scenes() != null) {
+                for (Dtos.ScriptSceneDto s : e.scenes()) {
+                    if (s == null || scs.size() >= 200) {
+                        continue;
+                    }
+                    String content = s.content() == null ? "" : s.content();
+                    String desc = descOfContent(content);
+                    String title = s.title() == null || s.title().isBlank()
+                            ? deriveTitle(desc) : slice(s.title().trim(), 60);
+                    List<Pair> dlg = new ArrayList<>();
+                    if (s.dialogues() != null) {
+                        for (Dtos.ScriptDialogueDto d : s.dialogues()) {
+                            if (dlg.size() >= 400) {
+                                break;
+                            }
+                            if (d == null || d.speaker() == null || d.speaker().isBlank()
+                                    || d.line() == null || d.line().isBlank()) {
+                                continue;
+                            }
+                            dlg.add(new Pair(slice(d.speaker().trim(), 20), d.line()));
+                        }
+                    }
+                    scs.add(new ImportedScene(scs.size() + 1, title,
+                            inferDayNight(desc, content), inferIndoorOutdoor(desc, content),
+                            cleanNames(s.chars()), cleanNames(s.props()), content, dlg));
+                }
+            }
+            eps.add(new ImportedEpisode(lastNo, epTitle, scs, new ArrayList<>()));
+        }
+        /* [v280] 标签不在 fromBody 里重新推断 —— 直接沿用前端交回的值（用户可能在预览里改过） */
+        return new Parsed(eps, new ArrayList<>(), com.yingju.util.ScriptTags.normalize(body.tags()));
+    }
+
+    private static List<String> cleanNames(List<String> in) {
+        List<String> out = new ArrayList<>();
+        if (in == null) {
+            return out;
+        }
+        for (String s : in) {
+            if (s == null || s.isBlank()) {
+                continue;
+            }
+            String v = slice(s.trim(), 40);
+            if (!out.contains(v)) {
+                out.add(v);
+            }
+            if (out.size() >= 20) {
+                break;
+            }
+        }
+        return out;
     }
 
     /**
@@ -284,6 +898,13 @@ public class ScriptImportService {
             script.setActualEpisodes(epTotal);
             script.setUpdatedAt(now);
             scriptMapper.updateById(script);
+        }
+        /* [v280] 剧本标签：**覆盖写**。
+           为什么覆盖而不是合并：导入 = 换了一份剧本，旧剧本的题材标签（比如「都市」）留着
+           会和新剧本（「仙侠」）打架，而标签是要喂给 AI 判方向的 —— 错标签比没标签更坏。
+           标签为空（规则识别 / 视频拆解产出）时不动库，避免把用户手填的标签清掉。 */
+        if (parsed.tags != null && !parsed.tags.isEmpty()) {
+            projectService.replaceTags(projectId, parsed.tags);
         }
         // 免费操作，仅记日志
         ApiCallLog l = new ApiCallLog();
@@ -509,7 +1130,13 @@ public class ScriptImportService {
 
     /** content 首行即「【场景】<布景描述>」，取出描述用于环境推断（兼容早期落库的「【动作】」前缀） */
     private static String descOf(ImportedScene sc) {
-        String c = sc.content == null ? "" : sc.content;
+        return descOfContent(sc.content);
+    }
+
+    /** [v275] 抽成「按 content 文本取描述」的版本：AI 链路在构造 ImportedScene 之前就要算 dn/io，
+     *  不能只认 ImportedScene。两处共用一份实现，避免「正则路径改了、AI 路径没改」的漂移。 */
+    static String descOfContent(String content) {
+        String c = content == null ? "" : content;
         int nl = c.indexOf('\n');
         String first = nl >= 0 ? c.substring(0, nl) : c;
         for (String p : new String[]{"【场景】", "【动作】"}) {
@@ -521,7 +1148,7 @@ public class ScriptImportService {
     }
 
     /** 日/夜：描述优先；描述无时间信号时回退扫内容（只认强特征词，避免「昨晚」这类误判） */
-    private static String inferDayNight(String desc, String content) {
+    static String inferDayNight(String desc, String content) {
         String d = desc == null ? "" : desc;
         if (d.contains("夜") || d.contains("晚")) {
             return "night";
@@ -538,7 +1165,7 @@ public class ScriptImportService {
     }
 
     /** 内/外：描述优先；回退扫内容 */
-    private static String inferIndoorOutdoor(String desc, String content) {
+    static String inferIndoorOutdoor(String desc, String content) {
         String d = desc == null ? "" : desc;
         if (d.contains("室内") || d.contains("内景") || d.contains("屋") || d.contains("厅")
                 || d.contains("店") || d.contains("房")) {
@@ -555,7 +1182,7 @@ public class ScriptImportService {
     }
 
     /** [v133g] 从场景描述派生短标题：取首个分句（避逗号），避免 60 字截断成半句 */
-    private static String deriveTitle(String desc) {
+    static String deriveTitle(String desc) {
         if (desc == null || desc.isBlank()) {
             return "第1幕";
         }
@@ -585,6 +1212,67 @@ public class ScriptImportService {
             }
         }
         return out;
+    }
+
+    /** [v275] 判断一行是否为分集标记（第N集 / EP N）。
+     *  AI 分块拿它当优先切分点；口径**必须**与 parse() 一致（同样要排除含场景/人物/道具的行），
+     *  否则会把「场景：人物：…」这种行当成集边界，切出半集。 */
+    static boolean isEpisodeHeader(String trimmed) {
+        return trimmed != null && !trimmed.isEmpty()
+                && RE_EP.matcher(trimmed).find() && !RE_EP_SKIP.matcher(trimmed).find();
+    }
+
+    /**
+     * [v276] 把一段「幕原文」按行归类成 对白 + content 行。
+     *
+     * <p>为什么需要它：AI 路径改造后**不再让模型抄正文**（抄一遍 = 输出量等于输入量 = 慢 10 倍、贵 4 倍），
+     * 模型只给「幕骨架 + 该幕第一句 anchor」，正文由后端按 anchor 从原文切出来。
+     * 切出来的原文要变成 content 与 dialogues，这里复用与 {@link #parse} 完全一致的行级口径：
+     * <ul>
+     *   <li>（旁白）/（画外音）… → dialogues 记 (旁白, 内容)，content 写「【旁白】内容」；</li>
+     *   <li>「角色：台词」 → dialogues 记 (角色, 台词)，content 同样写进去；</li>
+     *   <li>其余 → content 原样保留（动作、走位、画面描述）；</li>
+     *   <li>以 | 开头的元标注 → 丢弃。</li>
+     * </ul>
+     * 两条链路必须共用这一份实现：各写一份的结果是「正则导入的旁白有配音、AI 导入的漏配」。
+     */
+    static void parseSceneBlock(String block, List<Pair> dialogues, List<String> bodyLines) {
+        if (block == null || block.isEmpty()) {
+            return;
+        }
+        for (String line : block.split("\\r?\\n")) {
+            String t = line == null ? "" : line.trim();
+            if (t.isEmpty()) {
+                continue;
+            }
+            Matcher mNa = RE_NARR.matcher(t);
+            boolean isNarr = mNa.find();
+            if (!isNarr) {
+                Matcher fb = RE_NARR_FALLBACK.matcher(t);
+                if (fb.find() && !RE_NARR_SKIP_KEY.matcher(fb.group(1).trim()).find()) {
+                    mNa = fb;
+                    isNarr = true;
+                }
+            }
+            if (isNarr) {
+                String narr = mNa.group(mNa.groupCount()).trim();
+                dialogues.add(new Pair("旁白", narr));
+                bodyLines.add("【旁白】" + narr);
+                continue;
+            }
+            if (RE_META.matcher(t).find()) {
+                continue;
+            }
+            Matcher mDl = RE_DLG.matcher(t);
+            if (mDl.find()) {
+                String spk = mDl.group(1).trim();
+                String dlg = mDl.group(2).trim();
+                dialogues.add(new Pair(spk, dlg));
+                bodyLines.add(spk + "：" + dlg);
+                continue;
+            }
+            bodyLines.add(t);
+        }
     }
 
     private static int parseInt(String s) {
@@ -727,7 +1415,7 @@ public class ScriptImportService {
         return arr.toString();
     }
 
-    private static String slice(String s, int max) {
+    static String slice(String s, int max) {
         if (s == null) {
             return "";
         }
@@ -814,6 +1502,12 @@ public class ScriptImportService {
     public record Err(int line, String reason, String text) {
     }
 
-    public record Parsed(List<ImportedEpisode> episodes, List<Err> errors) {
+    public record Parsed(List<ImportedEpisode> episodes, List<Err> errors,
+                         /* [v280] 标签：只有 AI 识别会给；正则识别 + 视频拆解恒为空 */
+                         List<String> tags) {
+        /** 兼容构造：不产出标签的调用点（正则识别 / 视频拆解）不用改 */
+        public Parsed(List<ImportedEpisode> episodes, List<Err> errors) {
+            this(episodes, errors, new ArrayList<>());
+        }
     }
 }

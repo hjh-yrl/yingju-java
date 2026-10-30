@@ -119,7 +119,22 @@ public class ModelGatewayService {
      * @param keyOverride 非空时覆盖 provider.api_key（每用户每节点的自有中转 Token；为空用供应商 key）
      */
     public ChatResult invokeChat(ModelCatalog model, String prompt, String userId, String nodeName, String keyOverride) {
-        return invokeChat(model, prompt, null, userId, nodeName, keyOverride);
+        return invokeChat(model, prompt, null, userId, nodeName, keyOverride, false);
+    }
+
+    /**
+     * [v277] {@code noThinking=true} 时在请求体里带 {@code "thinking":{"type":"disabled"}}。
+     *
+     * <p>为什么要这个开关：默认 chat 模型（deepseek-v4.1-flash）是**思考模型**，
+     * 实测「剧本结构抽取」这种纯格式化任务的 completion 里 85~90% 是 reasoning
+     * （单块 12k completion / 10.8k reasoning，单块耗时 45~75 秒），
+     * 而关掉思考后**正文质量不变**（同一段对比 content 完全一致）、token 降一个数量级。
+     *
+     * <p>只给「结构化抽取」这类节点用；需要推理的节点（分镜/资产提示词等）保持默认。
+     */
+    public ChatResult invokeChat(ModelCatalog model, String prompt, String userId, String nodeName,
+                                 String keyOverride, boolean noThinking) {
+        return invokeChat(model, prompt, null, userId, nodeName, keyOverride, noThinking);
     }
 
     /**
@@ -134,6 +149,11 @@ public class ModelGatewayService {
      */
     public ChatResult invokeChat(ModelCatalog model, String prompt, List<Map<String, Object>> contentParts,
                                  String userId, String nodeName, String keyOverride) {
+        return invokeChat(model, prompt, contentParts, userId, nodeName, keyOverride, false);
+    }
+
+    public ChatResult invokeChat(ModelCatalog model, String prompt, List<Map<String, Object>> contentParts,
+                                 String userId, String nodeName, String keyOverride, boolean noThinking) {
         String modelId = model.getId();
         List<ModelChannel> list = channelMapper.selectList(new LambdaQueryWrapper<ModelChannel>()
                 .eq(ModelChannel::getModelCatalogId, modelId)
@@ -184,7 +204,8 @@ public class ModelGatewayService {
             for (int attempt = 0; attempt <= retries; attempt++) {
                 boolean hasKey = !effectiveKey.isBlank();
                 ChannelResp r = hasKey
-                        ? callChannelHttp(provider, model, prompt, contentParts, EXTERNAL_TIMEOUT_SEC, userId, nodeName)
+                        ? callChannelHttp(provider, model, prompt, contentParts, EXTERNAL_TIMEOUT_SEC,
+                                userId, nodeName, noThinking)
                         : simulatedResp(provider, model);
                 if (r.ok()) {
                     markChannel(channelId, "ok", "");
@@ -500,13 +521,21 @@ public class ModelGatewayService {
 
     private ChannelResp callChannelHttp(ModelProvider provider, ModelCatalog model, String prompt,
                                         int timeoutSec, String userId, String nodeName) {
-        return callChannelHttp(provider, model, prompt, null, timeoutSec, userId, nodeName);
+        return callChannelHttp(provider, model, prompt, null, timeoutSec, userId, nodeName, false);
     }
 
     /** [v238] contentParts 非空 → 多模态 content 数组；否则保持原来的纯文本字符串 */
     private ChannelResp callChannelHttp(ModelProvider provider, ModelCatalog model, String prompt,
                                         List<Map<String, Object>> contentParts,
                                         int timeoutSec, String userId, String nodeName) {
+        return callChannelHttp(provider, model, prompt, contentParts, timeoutSec, userId, nodeName, false);
+    }
+
+    /** [v277] {@code noThinking} → 请求体带 thinking:disabled；上游若不认（400/422）自动摘掉该字段重试同档位。 */
+    private ChannelResp callChannelHttp(ModelProvider provider, ModelCatalog model, String prompt,
+                                        List<Map<String, Object>> contentParts,
+                                        int timeoutSec, String userId, String nodeName,
+                                        boolean noThinking) {
         String apiUrl = nz(provider.getApiUrl());
         String base = apiUrl.replaceAll("/+$", "").replaceAll("/chat/completions$", "");
         String upstreamModel = effectiveModel(model);
@@ -523,6 +552,8 @@ public class ModelGatewayService {
         Map<String, Object> body = null;
         long started = System.currentTimeMillis();
         int attemptIdx = 0;
+        /* [v277] 思考开关：上游不认这个字段时会 400，此时摘掉它重试同一档位（不静默降级成"没识别"） */
+        boolean disableThinking = noThinking;
         for (; attemptIdx < maxTokens.length; attemptIdx++) {
             int mt = maxTokens[attemptIdx];
             body = new LinkedHashMap<>();
@@ -533,6 +564,10 @@ public class ModelGatewayService {
                             : (prompt == null ? "测试调用" : prompt))));
             body.put("stream", false);
             body.put("max_tokens", mt);
+            if (disableThinking) {
+                /* 关掉「思考」：纯结构化抽取任务，思考只把耗时/token 放大一个数量级，正文质量不变 */
+                body.put("thinking", Map.of("type", "disabled"));
+            }
             String bodyJson = write(body);
             // 统一 header 构建（bearer / api-key / custom_headers 叠加，与测试/轮询共用）
             Map<String, String> headers = buildProviderHeaders(provider);
@@ -566,6 +601,19 @@ public class ModelGatewayService {
                 }
                 // 上游拒绝超大 max_tokens（常见于网关钳制输出上限）且还有更低档位 -> 降级重试
                 String lower = resBody.toLowerCase();
+                /* [v277] 先判「思考开关被拒」：未知字段 / 不支持的参数 → 摘掉字段重试同一档位。
+                   注意 attemptIdx-- 后 continue 会让循环自增回同一档位，而 disableThinking 已置 false，
+                   所以这个分支最多触发一次，不会死循环。 */
+                boolean thinkingRejected = disableThinking
+                        && (resStatus == 400 || resStatus == 422 || resStatus == 500)
+                        && (lower.contains("thinking") || lower.contains("reasoning")
+                            || lower.contains("unknown") || lower.contains("unsupported")
+                            || lower.contains("invalid"));
+                if (thinkingRejected) {
+                    disableThinking = false;
+                    attemptIdx--;
+                    continue;
+                }
                 boolean maxTokensRejected = (resStatus == 400 || resStatus == 422 || resStatus == 413)
                         && (lower.contains("max_tokens") || lower.contains("maximum context length")
                             || lower.contains("max context") || lower.contains("output token"));

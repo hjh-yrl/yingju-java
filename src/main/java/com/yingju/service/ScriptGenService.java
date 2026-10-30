@@ -381,6 +381,8 @@ public class ScriptGenService {
         long durationMs = 0;
         boolean simulated = false;
         String simWarning = "";
+        /* [v280] 本轮 AI 产出的剧本标签（空列表 = 模型没给 / 走本地模板，此时不动库里的标签） */
+        List<String> aiTags = new ArrayList<>();
 
         if (modelCode != null && !modelCode.isEmpty() && modelRow != null) {
             usedModelCode = modelCode;
@@ -405,6 +407,9 @@ public class ScriptGenService {
                         + "如需真实剧本，请在模型目录配置可用渠道或选择其他模型";
             } else {
                 String content = res.content() == null ? "" : res.content();
+                /* [v280] 先取标签再解析集：两者用同一份内容，标签解析失败不影响剧本落库
+                   （标签是锦上添花，绝不能因为它把整次生成判失败 → 那是白烧一次 token） */
+                aiTags = parseTags(content);
                 List<Ep> parsed = parseScriptJson(content, total);
                 if (parsed.isEmpty()) {
                     String reason = refund(user.id(), projectId, estCost, newBalance,
@@ -503,6 +508,22 @@ public class ScriptGenService {
 
         /* ---------- scripts 快照 + 积分流水 + 调用日志 ---------- */
         upsertScript(projectId, themeName, total, finalEps, now);
+        /* [v280] 剧本标签落库：
+           · 全新生成 → **覆盖**（换了整部剧，旧标签会误导后续 AI 判方向）；
+           · 续写 → **合并**（仍是同一部剧，旧标签继续有效，AI 新给的可能只是本段情绪词）。
+           标签为空时一律不动库：本地模板生成/模型没给标签都不该把用户手填的标签清掉。 */
+        if (!aiTags.isEmpty()) {
+            List<String> finalTags = continuation
+                    ? com.yingju.util.ScriptTags.merge(aiTags,
+                            com.yingju.util.ScriptTags.fromJson(om, project.getTags()))
+                    : aiTags;
+            try {
+                projectService.replaceTags(projectId, finalTags);
+            } catch (Exception e) {
+                /* 标签写失败不影响剧本主流程（剧本已经落库、钱已经结算） */
+                log.warn("[v280] 剧本标签落库失败 project={} err={}", projectId, e.toString());
+            }
+        }
         PointsTransaction tx = new PointsTransaction();
         tx.setId(Secure.uuid());
         tx.setUserId(user.id());
@@ -1394,10 +1415,19 @@ public class ScriptGenService {
      */
     private String buildPrompt(boolean continuation, String ctx, int total, int startNo, String themeName,
                                String logline, String background) {
-        String schema = "{\"episodes\":[{\"episodeNo\":%d,\"title\":\"集标题\",\"logline\":\"一句话简介\","
+        /* [v280] 根对象多一个 tags：3~7 个中文短词概括题材与看点。
+           放在根上而不是每集上 —— 标签是**整剧**属性，逐集标会让同一标签重复 N 次，
+           前端还得去重后才知道这部剧是什么类型。 */
+        String schema = "{\"tags\":[\"仙侠\",\"复仇\",\"虐恋\"],"
+                + "\"episodes\":[{\"episodeNo\":%d,\"title\":\"集标题\",\"logline\":\"一句话简介\","
                 + "\"coreConflict\":\"核心冲突\",\"positioning\":\"剧集定位\","
                 + "\"scenes\":[{\"sceneNo\":1,\"title\":\"幕标题\",\"dn\":\"日或夜\",\"io\":\"内或外\","
                 + "\"chars\":[\"角色\"],\"props\":[\"道具\"],\"content\":\"幕内容\"}]}]}";
+        /* [v280] 标签口径与「导入剧本识别」完全一致（同一位用户在两条路径上看到的词性要一样）。
+           明确排除人名/地名/集名/道具名 —— 那些是角色与资产信息，混进标签会让 AI 判方向时被带偏。 */
+        String tagsClause = "tags 用 3~7 个中文短词概括题材与看点（如「仙侠」「复仇」「虐恋」「甜宠」「悬疑」「逆袭」），"
+                + "每个 2~6 个字，不要句子、不要 # 号；只写题材类型/情绪基调/受众向，"
+                + "不要写人名、地名、集名、道具名、职位名，不要「都市」「短剧」这类不限定的词。\n";
         /* [v162] 项目背景块：只拼接非空项，避免出现「一句话概括：（空）」这类噪声 */
         StringBuilder bg = new StringBuilder();
         if (logline != null && !logline.isBlank()) {
@@ -1439,7 +1469,8 @@ public class ScriptGenService {
             String taskDesc = "这是一部竖屏短剧，请【续写】接下来的 " + total + " 集，集号从 " + startNo
                     + " 开始（episodeNo 依次为 " + startNo + "、" + (startNo + 1) + "…）。\n";
             String taskTail = "已有剧情上下文：\n"
-                    + ctx + "\n\n要求：保持角色与设定一致，承接上文结局自然推进剧情，每集 3-5 幕。严格只返回一个 JSON 对象，"
+                    + ctx + "\n\n要求：保持角色与设定一致，承接上文结局自然推进剧情，每集 3-5 幕。"
+                    + tagsClause + "严格只返回一个 JSON 对象，"
                     + "禁止任何额外文字或 markdown 代码块标记，结构：" + String.format(schema, startNo)
                     + "。必须恰好生成 " + total + " 集，不得多不得少。" + qualityBlock;
             String defaultPrompt = "你是专业短剧编剧。" + taskDesc + bgBlock + qualityBlock + taskTail;
@@ -1459,6 +1490,7 @@ public class ScriptGenService {
         /* [v174-需求9] 内置文案 + 后台模板覆盖（node=script_generate，mode=fresh） */
         String taskDesc = themeClause + total + " 集竖屏短剧大纲。\n";
         String taskTail = (bgBlock.isEmpty() ? "" : "创作时必须以上述设定为准（人物关系、世界观、核心冲突不得偏离）。\n")
+                + tagsClause
                 + "严格只返回一个 JSON 对象，禁止任何额外文字或 markdown 代码块标记，结构："
                 + String.format(schema, 1)
                 + "。必须恰好生成 " + total + " 集，每集 3-5 幕，集号从 1 到 " + total + " 连续，不得多不得少。" + qualityBlock;
@@ -1679,6 +1711,40 @@ public class ScriptGenService {
      * 5) parseTree 失败时回退：尝试截断到最后一个 '},' 后再加 '}' 重新解析（应对 JSON 被截断场景）
      * 6) episodes 数组或顶层数组都接受
      */
+    /**
+     * [v280] 从模型返回里取根级 {@code tags} 数组。
+     *
+     * <p>为什么单独解析、且失败一律返回空列表：标签是附加信息，
+     * 解析失败（模型把 tags 忘了、JSON 被截断、返回了散文）都不该让这次已经花了钱的生成
+     * 判成失败 —— 剧本结构本身能解析就足够交付。
+     */
+    private List<String> parseTags(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return new ArrayList<>();
+        }
+        try {
+            String s = THINK_BLOCK.matcher(raw).replaceAll("");
+            s = FENCE_ANY.matcher(s).replaceAll("").trim();
+            int start = s.indexOf('{');
+            int end = s.lastIndexOf('}');
+            if (start < 0 || end <= start) {
+                return new ArrayList<>();
+            }
+            JsonNode root = om.readTree(s.substring(start, end + 1));
+            JsonNode t = root.path("tags");
+            if (!t.isArray()) {
+                return new ArrayList<>();
+            }
+            List<String> out = new ArrayList<>();
+            for (JsonNode n : t) {
+                out.add(n.asText(""));
+            }
+            return com.yingju.util.ScriptTags.normalize(out);
+        } catch (Exception e) {
+            return new ArrayList<>();
+        }
+    }
+
     private List<Ep> parseScriptJson(String raw, int total) {
         if (raw == null || raw.isBlank()) {
             return List.of();

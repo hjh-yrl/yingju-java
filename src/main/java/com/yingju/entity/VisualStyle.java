@@ -20,6 +20,14 @@ public class VisualStyle {
     private String userId;
     /** system | user */
     private String scope;
+    /**
+     * [v280] 风格分类：真人 / 3D / 2D；空串 = 未分类。
+     *
+     * <p>为什么单开一列而不是从名称里猜：风格名是运营随手写的（「仿真人」「写实」「复古港风」），
+     * 正则猜「真人」必然误判；分类必须是**显式数据**，后台才能可靠地按分类筛选。
+     * 只允许这三个值 + 空串，归一化在 {@code AdminVisualStyleService.normCategory}。
+     */
+    private String styleCategory;
     private String name;
     /** 风格定义：确认风格后拼进资产生成提示词 */
     private String definition;

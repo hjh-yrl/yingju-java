@@ -31,6 +31,8 @@ public class WebConfig implements WebMvcConfigurer {
                         "/auth/send-sms-code", "/auth/register-by-phone", "/auth/reset-password-by-phone",
                         "/auth/login-by-phone", "/auth/register", "/auth/login",
                         "/packages", "/member-levels",
+                        /* [v274] 成片分享页：凭随机码公开访问（链接本身就是凭证，见 ShareService 注释） */
+                        "/s/**",
                         "/files/**", "/error");
     }
 
@@ -40,6 +42,10 @@ public class WebConfig implements WebMvcConfigurer {
                 .allowedOriginPatterns("*")
                 .allowedMethods("*")
                 .allowedHeaders("*")
+                /* [v274] 必须显式暴露该头：跨域下浏览器只放行 6 个「简单响应头」，
+                   Content-Disposition 不在其中 —— 前端读不到它就只能用兜底文件名，
+                   实测所有剧本导出都存成「剧本.docx」，下第二份直接覆盖第一份。 */
+                .exposedHeaders("Content-Disposition")
                 .allowCredentials(false)
                 .maxAge(3600);
     }

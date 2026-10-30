@@ -82,6 +82,9 @@ public final class Dtos {
                两者分离后，用户编辑框里永远只有自己写的内容，不会被 AI 产物污染。
                ⚠️ 加字段后必须同步 Mappers.toProjectDto 构造点 */
             String loglineOriginal, String backgroundOriginal,
+            /* [v280] 剧本标签（多选、可自定义）：由「AI 生成剧本」「导入剧本识别」写入，用户可增删。
+               ⚠️ 加字段后必须同步 Mappers.toProjectDto 构造点 */
+            List<String> tags,
             /* [v162-2] 已生成幕数（scenes 计数）。前端「自动生成资产 / 一键生成」弹窗据此
                默认选中**有剧本**的项目 —— 原先固定选列表第一个（= 最新创建的），而新建项目
                往往还没有幕 → 候选必然为空，用户以为「自动生成坏了」。
@@ -187,6 +190,8 @@ public final class Dtos {
                传了 original 时后端会用它重置 logline/background（旧 AI 段不再滞留在表单里），
                下次生成时再由 Step0 重新拼「原话 + 新走向」。 */
             String loglineOriginal, String backgroundOriginal,
+            /* [v280] 剧本标签：null=不更新；传 [] = 清空。清洗口径见 ScriptTags.normalize */
+            List<String> tags,
             /* [v211] 是否需要剧本（null 不更新）：项目卡片/详情里可改 */
             Boolean needScript) {
     }
@@ -964,6 +969,52 @@ public final class Dtos {
                                    Boolean autoAssetStarted, String autoAssetWarning) {
     }
 
+    /* ---------------- [v275] 剧本导入：大模型理解 + 预览确认 ----------------
+       「预览 → 确认」两段式：preview 只识别不落库，把**完整结构**回给前端；
+       用户确认后前端把同一份结构原样提交给 commit 落库。
+       好处是后端无需缓存/会话（服务重启、多实例都不影响），且以后要支持「预览里手动改两行再导入」时
+       只需在前端编辑 body，后端契约不变。 */
+
+    /** 一条对白（旁白不进来，与正则链路口径一致：旁白只进 content） */
+    public record ScriptDialogueDto(String speaker, String line) {
+    }
+
+    /** 一幕。字段与 ScriptImportService.ImportedScene 一一对应（dn/io 由后端按 content 重新推断，
+     *  不放进契约，避免前端能伪造出「白天/室内」这类影响分镜与出图的枚举值）。 */
+    public record ScriptSceneDto(String title, String content, List<String> chars, List<String> props,
+                                 List<ScriptDialogueDto> dialogues) {
+    }
+
+    public record ScriptEpDto(Integer episodeNo, String title, List<ScriptSceneDto> scenes) {
+    }
+
+    /** 整篇结构：预览回给前端、确认时前端原样交回 */
+    public record ScriptBodyDto(List<ScriptEpDto> episodes,
+                                /* [v280] 识别出的剧本标签（3~7 个为宜）。随 body 一起交回 commit，
+                                   所以预览里改过的标签也能落库 —— 不依赖服务端会话 */
+                                List<String> tags) {
+    }
+
+    /** 识别预览：engine=regex（行首规则命中）/ ai（大模型理解）
+     *  aiTokens/aiCredits = 本次智能识别的真实用量与扣费（走正则时恒为 0，AI 没被采用时也已全额退回）；
+     *  balance = 本次操作后的真实余额（前端直接显示，不再自己算）。 */
+    public record ScriptPreviewResp(String engine, String aiNote, Integer totalEpisodes,
+                                    Integer totalScenes, Integer totalDialogues, Integer totalChars,
+                                    Integer totalProps, Integer unclassified, Integer totalLines,
+                                    List<ImportError> errors, List<String> warnings,
+                                    Integer aiTokens, Integer aiCredits, Integer balance,
+                                    ScriptBodyDto body) {
+    }
+
+    /** 确认导入请求：body 即 preview 返回的 ScriptBodyDto */
+    public record ScriptCommitReq(String projectId, String sourceName, String engine, ScriptBodyDto body,
+                                  Boolean autoAssets) {
+    }
+
+    /** [v279] 粘贴文字导入的识别预览请求（不经过文件上传） */
+    public record ScriptPreviewTextReq(String projectId, String text) {
+    }
+
     /* ---------------- B6 视频拆解（外链导入 / 本地上传 → 剧本初稿） ---------------- */
 
     /** 拆解请求：url 模式传 link；file 模式先 POST /video-reverse/upload 拿 uploadToken。
@@ -1148,16 +1199,19 @@ public final class Dtos {
 
     /* ---------------- [v77] 视觉风格 ---------------- */
 
-    /** 风格条目：scope = system（系统预设）| user（用户自建） */
-    public record VisualStyleDto(String id, String scope, String name, String definition,
+    /** 风格条目：scope = system（系统预设）| user（用户自建）
+     *  [v280] 新增 styleCategory（真人 / 3D / 2D，空串=未分类）—— 前后台都靠它做分类筛选。
+     *  ⚠️ 加字段后必须同步 VisualStyleService.toDto 与 AdminVisualStyleService.toDto 两处构造点。 */
+    public record VisualStyleDto(String id, String scope, String styleCategory, String name, String definition,
                                  String imageUrl, Integer sortNo, String createdAt) {
     }
 
     public record VisualStyleListResp(List<VisualStyleDto> styles) {
     }
 
-    /** 新建用户风格：名称必填；定义与图片可选（定义不填 = 不强限定画面风格） */
-    public record VisualStyleCreateReq(String name, String definition, String imageUrl) {
+    /** 新建用户风格：名称必填；定义与图片可选（定义不填 = 不强限定画面风格）
+     *  [v280] styleCategory 可选：用户自己知道自己的风格属于真人/3D/2D 时可以直接归类 */
+    public record VisualStyleCreateReq(String name, String definition, String imageUrl, String styleCategory) {
     }
 
     /** 某项目当前选中的风格（projectId 传空/不传 = 个人资产库那一份） */
@@ -1170,7 +1224,9 @@ public final class Dtos {
     /* ---------------- [v78] admin 视觉风格库 + 任务提示词模板 ---------------- */
 
     /** 管理员新增/编辑系统风格：名称必填；定义/图片可选 */
-    public record AdminVisualStyleSaveReq(String name, String definition, String imageUrl, Integer sortNo) {
+    public record AdminVisualStyleSaveReq(String name, String definition, String imageUrl, Integer sortNo,
+                                          /* [v280] 风格分类：真人 / 3D / 2D（空串=未分类） */
+                                          String styleCategory) {
     }
 
     /* ---------------- [v236b] 系统音色库 ----------------
@@ -1577,5 +1633,113 @@ public final class Dtos {
     }
 
     public record SkillBindResp(List<String> skillIds) {
+    }
+
+    /* ================= [v274] 团队成员与权限 ================= */
+
+    /**
+     * 团队成员条目。phone 已脱敏 —— 协作界面不该把成员完整手机号铺在列表里。
+     *
+     * @param myRole    当前用户在团队里的角色（用于前端灰掉自己不能做的操作）
+     * @param canManage 当前用户能否邀请/改角色/移除（前端据此决定是否渲染管理入口）
+     */
+    public record TeamMemberDto(String id, String userId, String username, String nickname,
+                                String phone, String role, String status, String joinedAt) {
+    }
+
+    public record TeamMembersResp(List<TeamMemberDto> members, String myRole, boolean canManage) {
+    }
+
+    /** 邀请入参：account 支持手机号或用户名（只允许已注册账号） */
+    public record TeamInviteReq(String account, String role) {
+    }
+
+    public record TeamRoleReq(String role) {
+    }
+
+    /* ================= [v274] 剧本 / 分镜 版本历史 ================= */
+
+    /** @param summary 人话摘要，如「3 集 12 幕 64 条对白」；列表页直接显示它，不解析快照 */
+    public record VersionDto(String id, String kind, int versionNo, int itemCount,
+                             String summary, String source, String createdAt) {
+    }
+
+    public record VersionsResp(List<VersionDto> versions) {
+    }
+
+    /** 详情才带 snapshot 正文 —— 列表接口返回正文会把几十 MB 的 JSON 全推给前端 */
+    public record VersionDetailDto(String id, int versionNo, String summary,
+                                   String createdAt, String snapshot) {
+    }
+
+    /* ================= [v274] 系列剧 + 资产跨项目复用 ================= */
+
+    /** @param projectCount 系列下我有权限的项目数（不是全库总数） */
+    public record SeriesDto(String id, String name, String description, int projectCount, String createdAt) {
+    }
+
+    public record SeriesResp(List<SeriesDto> series) {
+    }
+
+    public record SeriesSaveReq(String name, String description) {
+    }
+
+    /** 项目归属系列：seriesId 传 null / 空串 = 移出系列 */
+    public record ProjectSeriesReq(String seriesId) {
+    }
+
+    public record ProjectSeriesDto(String projectId, String seriesId, String seriesName) {
+    }
+
+    /**
+     * 可复用的源资产（只列根资产）。
+     *
+     * @param childCount 该角色下的年龄段/造型子资产数量 —— 复用时会一起拷过去
+     * @param kind       中文类型（人物 / 场地 / 道具）
+     */
+    public record ReusableAssetDto(String id, String kind, String name, String imageUrl,
+                                   String description, int childCount, int imageCount,
+                                   String reviewStatus, String sourceProjectName) {
+    }
+
+    public record ReusableAssetsResp(String sourceProjectId, String sourceProjectName,
+                                     List<ReusableAssetDto> assets) {
+    }
+
+    /** 复用入参：把 sourceProjectId 里的 assetIds（根资产）拷进 targetProjectId */
+    public record AssetReuseReq(String targetProjectId, String sourceProjectId, List<String> assetIds) {
+    }
+
+    /** @param created 实际新建的资产行数（含子资产）/ @param skipped 已存在同名同类型而跳过的根资产数 */
+    public record AssetReuseResp(int created, int skipped, int rootCount, List<String> skippedNames) {
+    }
+
+    /** 同系列的项目 id 列表（前端用来在「来源项目」下拉里优先排序 + 打「同系列」标） */
+    public record ProjectIdsResp(List<String> ids) {
+    }
+
+    /* ================= [v274] 成片分享 ================= */
+
+    /** 分享设置（控制台侧）：没有分享过时 id 为 null */
+    public record ShareLinkDto(String id, String projectId, String outputId, String title,
+                               boolean enabled, boolean expired, int viewCount,
+                               String createdAt, String expiresAt, String url) {
+    }
+
+    public record ShareLinkResp(ShareLinkDto share) {
+    }
+
+    /** 新建分享入参：expireDays 传 0 或 null = 永不过期 */
+    public record ShareCreateReq(String outputId, String title, Integer expireDays) {
+    }
+
+    /** 公开分享页的成片条目：url 直接可播，downloadUrl 走后端代理（带附件头，跨域也能存盘） */
+    public record SharedOutputDto(String id, int episodeNo, String url, String downloadUrl,
+                                  int durationMs, int clipCount, String createdAt) {
+    }
+
+    /** 公开分享页数据（**不带任何用户/项目内部 id 之外的隐私字段**） */
+    public record SharedPageDto(String code, String title, String projectName, String ownerName,
+                                String createdAt, String expiresAt, List<SharedOutputDto> outputs) {
     }
 }

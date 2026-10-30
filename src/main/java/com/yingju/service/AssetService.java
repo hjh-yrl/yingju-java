@@ -118,6 +118,8 @@ public class AssetService {
     private final AssetImageMapper imageMapper;
     /* [v73b] 资产图片上传替换用 */
     private final StorageService storage;
+    /* [v274] 存储回收：跨项目复用共用同一张图时，别处还引用就保留文件 */
+    private final StorageGc storageGc;
     private final ObjectMapper om;
     /** [v77] 视觉风格：生成时把项目所选风格的「风格定义」追加进提示词 */
     private final VisualStyleService visualStyleService;
@@ -139,7 +141,8 @@ public class AssetService {
                         VisualStyleService visualStyleService,
                         PromptTemplateService promptTemplateService,
                         VolcAssetService volcAssetService,
-                        VoicePresetService voicePresetService) {
+                        VoicePresetService voicePresetService,
+                        StorageGc storageGc) {
         this.assetMapper = assetMapper;
         this.refMapper = refMapper;
         this.taskMapper = taskMapper;
@@ -157,6 +160,7 @@ public class AssetService {
         this.scriptMapper = scriptMapper;
         this.imageMapper = imageMapper;
         this.storage = storage;
+        this.storageGc = storageGc;
         this.om = om;
         this.visualStyleService = visualStyleService;
         this.promptTemplateService = promptTemplateService;
@@ -886,13 +890,10 @@ public class AssetService {
         if (img == null) {
             throw ApiException.notFound("图片不存在");
         }
-        /* [v120c] 同步删除存储对象（MinIO/本地）：仅删本存储域 URL，外部 URL 跳过不误删 */
-        try {
-            storage.delete(img.getImageUrl());
-        } catch (Exception e) {
-            log.warn("[asset] 删除存储对象失败（忽略，继续删记录）url={} err={}", img.getImageUrl(), e.toString());
-        }
         imageMapper.deleteById(imageId);
+        /* 删完行再回收文件：StorageGc 靠「还有没有别的行引用这个 URL」判断（跨项目复用的图会被别处共用），
+           放在 deleteById 之前会把待删的这行自己算成引用者 → 文件永远删不掉 */
+        storageGc.deleteIfOrphan(img.getImageUrl(), null, null);
         boolean wasCover = img.getImageUrl() != null && img.getImageUrl().equals(a.getImageUrl());
         if (wasCover) {
             /* [v80] 封面被删：回落到剩余最新一张（无则清空），资产状态回草稿；
@@ -1207,19 +1208,12 @@ public class AssetService {
                 .eq(AssetImage::getAssetId, assetId));
         /* [v120c] 同步删除存储对象（MinIO/本地）：逐个删图片 + 资产封面；仅删本存储域 URL */
         for (AssetImage im : imgs) {
-            try {
-                storage.delete(im.getImageUrl());
-            } catch (Exception e) {
-                log.warn("[asset] 删除存储对象失败（忽略）url={} err={}", im.getImageUrl(), e.toString());
-            }
+            /* [v274] 同上：共用 URL 的图片只回收没人用的那一份 */
+            storageGc.deleteIfOrphan(im.getImageUrl(), assetId, null);
         }
         Asset a = assetMapper.selectById(assetId);
         if (a != null) {
-            try {
-                storage.delete(a.getImageUrl());
-            } catch (Exception e) {
-                log.warn("[asset] 删除资产封面存储对象失败（忽略）url={} err={}", a.getImageUrl(), e.toString());
-            }
+            storageGc.deleteIfOrphan(a.getImageUrl(), assetId, null);
         }
         imageMapper.delete(new LambdaQueryWrapper<AssetImage>().eq(AssetImage::getAssetId, assetId));
         /* [v120d] 资产本身的引用记录一并清理（此时已确认无有效引用） */
@@ -1360,17 +1354,10 @@ public class AssetService {
             List<AssetImage> cimgs = imageMapper.selectList(new LambdaQueryWrapper<AssetImage>()
                     .eq(AssetImage::getAssetId, child.getId()));
             for (AssetImage ci : cimgs) {
-                try {
-                    storage.delete(ci.getImageUrl());
-                } catch (Exception e) {
-                    log.warn("[asset] 删除子资产存储对象失败（忽略）url={} err={}", ci.getImageUrl(), e.toString());
-                }
+                /* [v274] 走 StorageGc：跨项目复用的资产共用同一张图，别处还引用就保留文件 */
+                storageGc.deleteIfOrphan(ci.getImageUrl(), child.getId(), null);
             }
-            try {
-                storage.delete(child.getImageUrl());
-            } catch (Exception e) {
-                log.warn("[asset] 删除子资产封面存储对象失败（忽略）url={} err={}", child.getImageUrl(), e.toString());
-            }
+            storageGc.deleteIfOrphan(child.getImageUrl(), child.getId(), null);
             imageMapper.delete(new LambdaQueryWrapper<AssetImage>().eq(AssetImage::getAssetId, child.getId()));
             /* [v120d] 子资产引用一并清理，避免留下孤儿引用 */
             refMapper.delete(new LambdaQueryWrapper<AssetReference>().eq(AssetReference::getAssetId, child.getId()));

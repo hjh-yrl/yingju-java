@@ -35,6 +35,14 @@ public class Project {
      * 「用户原始输入」再拼一遍 → 每生成一次累积一段（实测从 30 字滚到 1051 字，堆了 4 份重复）。
      */
     private String backgroundOriginal;
+    /**
+     * [v280] 剧本标签（json 字符串数组）。
+     *
+     * <p>写入方有三个：AI 生成剧本（root.tags）、导入剧本识别（识别结果的 tags）、用户在剧本信息里手改。
+     * 统一清洗口径见 {@link com.yingju.util.ScriptTags}；实体层保持 String ——
+     * JSON 列的读写都由该工具类转，不依赖 MyBatis 的 JSON TypeHandler（换驱动/老库都不会哑）。
+     */
+    private String tags;
     /** 短剧 / 漫剧 */
     private String type;
     /** draft / producing / completed */
@@ -43,6 +51,8 @@ public class Project {
     private String currentNode;
     private String tenantId;
     private String ownerId;
+    /** [v274] 所属系列（V39）：null = 不属于任何系列。系列只用于资产复用分组，不参与权限判定 */
+    private String seriesId;
     /** json（字幕） */
     private String subtitles;
     private Integer exportProgress;

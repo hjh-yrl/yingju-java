@@ -1,6 +1,7 @@
 package com.yingju.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.yingju.common.ApiException;
 import com.yingju.dto.Dtos;
@@ -8,9 +9,11 @@ import com.yingju.dto.Mappers;
 import com.yingju.entity.Asset;
 import com.yingju.entity.AssetImage;
 import com.yingju.entity.AssetReference;
+import com.yingju.entity.ContentVersion;
 import com.yingju.entity.Episode;
 import com.yingju.entity.Project;
 import com.yingju.entity.Scene;
+import com.yingju.entity.ShareLink;
 import com.yingju.entity.Script;
 import com.yingju.entity.Shot;
 import com.yingju.entity.ShotLens;
@@ -19,15 +22,18 @@ import com.yingju.entity.Storyboard;
 import com.yingju.mapper.AssetImageMapper;
 import com.yingju.mapper.AssetMapper;
 import com.yingju.mapper.AssetReferenceMapper;
+import com.yingju.mapper.ContentVersionMapper;
 import com.yingju.mapper.EpisodeMapper;
 import com.yingju.mapper.ProjectMapper;
 import com.yingju.mapper.SceneMapper;
 import com.yingju.mapper.ScriptMapper;
+import com.yingju.mapper.ShareLinkMapper;
 import com.yingju.mapper.ShotLensMapper;
 import com.yingju.mapper.ShotMapper;
 import com.yingju.mapper.ShotVideoHistoryMapper;
 import com.yingju.mapper.StoryboardMapper;
 import com.yingju.security.LoginUser;
+import com.yingju.security.ProjectPerm;
 import com.yingju.service.workflow.WorkflowModels;   /* [v185] stripAiSections：剥离 AI 段还原用户原话 */
 import com.yingju.storage.StorageService;
 import com.yingju.util.Secure;
@@ -60,9 +66,17 @@ public class ProjectService {
     private final ShotVideoHistoryMapper shotVideoHistoryMapper;
     private final AssetImageMapper assetImageMapper;
     private final AssetReferenceMapper assetReferenceMapper;
+    /* [v274] 版本快照连坐清理（此前漏删，删项目后 content_versions 留孤儿行） */
+    private final ContentVersionMapper contentVersionMapper;
+    /* [v274] 存储回收：共用 URL 的资产文件不能盲删 */
+    private final StorageGc storageGc;
+    /* [v274] 分享链接连坐清理（项目删了，/s/xxx 必须立刻 404，不能留孤儿行） */
+    private final ShareLinkMapper shareLinkMapper;
     private final StorageService storage;
     /* [v185] upsertScript 合并用（保留服务端字段，见该方法注释） */
     private final com.fasterxml.jackson.databind.ObjectMapper om;
+    /* [v274] 权限判据唯一来源（团队角色 → ProjectPerm） */
+    private final TeamAccessService teamAccess;
 
     private static final Logger log = LoggerFactory.getLogger(ProjectService.class);
 
@@ -71,9 +85,14 @@ public class ProjectService {
                           ShotMapper shotMapper, ShotLensMapper shotLensMapper,
                           ShotVideoHistoryMapper shotVideoHistoryMapper, AssetImageMapper assetImageMapper,
                           AssetReferenceMapper assetReferenceMapper,
+                          ContentVersionMapper contentVersionMapper,
+                          StorageGc storageGc,
+                          ShareLinkMapper shareLinkMapper,
                           StorageService storage,
-                          com.fasterxml.jackson.databind.ObjectMapper om) {
+                          com.fasterxml.jackson.databind.ObjectMapper om,
+                          TeamAccessService teamAccess) {
         this.om = om;
+        this.teamAccess = teamAccess;
         this.projectMapper = projectMapper;
         this.episodeMapper = episodeMapper;
         this.sceneMapper = sceneMapper;
@@ -85,33 +104,116 @@ public class ProjectService {
         this.shotVideoHistoryMapper = shotVideoHistoryMapper;
         this.assetImageMapper = assetImageMapper;
         this.assetReferenceMapper = assetReferenceMapper;
+        this.contentVersionMapper = contentVersionMapper;
+        this.storageGc = storageGc;
+        this.shareLinkMapper = shareLinkMapper;
         this.storage = storage;
     }
 
     /* ---------------- 权限 ---------------- */
 
-    /** 取项目并校验归属；缺失 404 / 越权 403（消息与线上一致） */
+    /**
+     * [v274] 取项目并校验**可写**权限（EDIT 及以上）；缺失 404 / 越权 403（消息与线上一致）。
+     *
+     * <p>⚠️ 全项目 30+ 处调用它，语义刻意保持「可写」而不是「可见」——
+     * 这些路径里绝大多数是生成/上传/改剧本等写操作，若放宽成 VIEW，
+     * 只读成员就能触发生成（花 owner 的积分）。要放行只读，请用 {@link #requireVisible}。
+     */
     public Project requireOwned(String projectId, LoginUser user) {
+        return requireAccess(projectId, user, ProjectPerm.EDIT);
+    }
+
+    /** [v274] 取项目并校验**仅可见**（VIEW 及以上）—— 只读/审片成员要读的接口必须用它 */
+    public Project requireVisible(String projectId, LoginUser user) {
+        return requireAccess(projectId, user, ProjectPerm.VIEW);
+    }
+
+    private Project requireAccess(String projectId, LoginUser user, ProjectPerm need) {
         Project p = projectMapper.selectById(projectId);
         if (p == null) {
             throw ApiException.notFound("项目不存在");
         }
-        if (!owned(p, user)) {
+        if (!teamAccess.permOf(p, user).atLeast(need)) {
             throw new ApiException(403, "无权访问该项目");
         }
         return p;
     }
 
+    /** [v274] 供其它 service 复用的权限校验入口（版本回滚、导出等），避免各自重复写判据 */
+    public Project requireAccessPublic(String projectId, LoginUser user, ProjectPerm need) {
+        return requireAccess(projectId, user, need);
+    }
+
+    /** [v274] 当前用户对项目的权限等级（前端据此灰掉不能做的按钮） */
+    public ProjectPerm permOf(String projectId, LoginUser user) {
+        Project p = projectMapper.selectById(projectId);
+        return p == null ? ProjectPerm.NONE : teamAccess.permOf(p, user);
+    }
+
     private boolean owned(Project p, LoginUser user) {
-        return p.getOwnerId().equals(user.id()) || user.isAdmin();
+        return teamAccess.permOf(p, user).atLeast(ProjectPerm.EDIT);
     }
 
     /* ---------------- 项目 CRUD ---------------- */
 
-    public Dtos.ProjectsResp listMine(LoginUser user) {
-        List<Project> rows = projectMapper.selectList(new LambdaQueryWrapper<Project>()
-                .eq(Project::getOwnerId, user.id())
-                .orderByDesc(Project::getCreatedAt));
+    /**
+     * [v274] 项目列表支持搜索 / 筛选 / 排序。
+     *
+     * <p>为什么参数放在服务端而不是前端内存过滤：`background` 这类长文本也在可搜范围内，
+     * 前端全量拉取后过滤在项目数增长后会拖慢首屏；且后续接团队成员（非 owner 也可见）时
+     * 前端拿到的本来就只是一部分，过滤逻辑必须跟可见性判定放在同一处。
+     *
+     * @param keyword 关键词，模糊匹配「项目名称」或「一句话概括」，空则不过滤
+     * @param status  draft / producing / completed，空则不过滤
+     * @param type    短剧 / 漫剧，空则不过滤
+     * @param sort    createdAt(默认) / updatedAt / name
+     * @param order   desc(默认) / asc
+     */
+    public Dtos.ProjectsResp listMine(LoginUser user, String keyword, String status, String type,
+                                      String sort, String order) {
+        LambdaQueryWrapper<Project> w = new LambdaQueryWrapper<>();
+        /* [v274] 可见范围 = 我创建的 + 我所在团队的全部项目。
+           「团队项目」这一项刻意按 tenant_id 放行，而不是逐项目授权 —— 这是产品选择：
+           加入团队即共享该团队下的所有项目，一次邀请覆盖全部现有与将来新建的项目。
+           ⚠️ 安全前提是「加入团队」必须显式：team_members 没有记录时这里走的是纯 owner 分支，
+           行为与改造前完全一致。 */
+        List<String> teamTenants = teamAccess.joinedTenantIds(user.id());
+        if (teamTenants.isEmpty()) {
+            w.eq(Project::getOwnerId, user.id());
+        } else {
+            w.and(q -> q.eq(Project::getOwnerId, user.id())
+                    .or().in(Project::getTenantId, teamTenants));
+        }
+        String kw = keyword == null ? "" : keyword.trim();
+        if (!kw.isEmpty()) {
+            /* 必须用 and(...) 包一层：否则 or 会和外层的 owner_id 条件并列，
+               变成「我的项目 OR 别人项目里名字匹配的」—— 越权泄露。 */
+            w.and(q -> q.like(Project::getName, kw).or().like(Project::getLogline, kw));
+        }
+        if (status != null && !status.isBlank()) {
+            w.eq(Project::getStatus, status.trim());
+        }
+        if (type != null && !type.isBlank()) {
+            w.eq(Project::getType, type.trim());
+        }
+        boolean asc = "asc".equalsIgnoreCase(order);
+        String sortKey = sort == null || sort.isBlank() ? "createdAt" : sort.trim();
+        /* [v274-fix] 「名称」这一档不能交给 MySQL 默认 collation：utf8mb4 对中文是按 Unicode
+           码点排的（测 U+6D4B < 豪 U+8C6A < 跳 U+8DF3 < 镜 U+955C），用户点「名称正序」看到的
+           是完全乱序。GBK 码位对 GB2312 常用汉字约等于拼音序，实测能把 彩/测/豪/口 排成预期。
+           ⚠️ 用了 last() 就**不能**再叠加 orderBy —— 否则 SQL 里出现两个 ORDER BY 直接 500。
+           拼接的是常量串（asc/desc 来自枚举判断），无用户输入，无注入面。 */
+        if ("name".equals(sortKey)) {
+            w.last("ORDER BY CONVERT(name USING gbk) " + (asc ? "ASC" : "DESC") + ", id DESC");
+        } else {
+            switch (sortKey) {
+                case "updatedAt" -> w.orderBy(true, asc, Project::getUpdatedAt);
+                default -> w.orderBy(true, asc, Project::getCreatedAt);
+            }
+            /* 排序键可能重复（同名/同一毫秒创建）→ 补一个稳定次序，避免翻页抖动 */
+            w.orderByDesc(Project::getId);
+        }
+        List<Project> rows = projectMapper.selectList(w);
         List<Dtos.ProjectDto> out = new ArrayList<>();
         for (Project p : rows) {
             out.add(detailDto(p));
@@ -120,7 +222,8 @@ public class ProjectService {
     }
 
     public Dtos.ProjectResp detail(String projectId, LoginUser user) {
-        Project p = requireOwned(projectId, user);
+        /* [v274] 读接口 → VIEW：只读/审片成员也要能打开项目 */
+        Project p = requireVisible(projectId, user);
         return new Dtos.ProjectResp(detailDto(p));
     }
 
@@ -161,6 +264,22 @@ public class ProjectService {
     }
 
     @Transactional
+    /**
+     * [v280] 覆盖项目剧本标签（AI 生成 / 导入识别落库时调用）。
+     *
+     * <p>为什么单开一个方法：三个写入方（生成、导入、用户手改）必须共用同一份清洗口径，
+     * 且**清空**时要真的写成 NULL —— 走 updateById 会被 MyBatis-Plus 的 null 跳过策略静默忽略。
+     *
+     * @param tags 已清洗的标签；传空列表表示清空
+     */
+    public void replaceTags(String projectId, java.util.List<String> tags) {
+        String json = com.yingju.util.ScriptTags.toJson(om, tags);
+        projectMapper.update(null, new LambdaUpdateWrapper<Project>()
+                .eq(Project::getId, projectId)
+                .set(Project::getTags, json)
+                .set(Project::getUpdatedAt, new Date()));
+    }
+
     public Dtos.ProjectResp update(String projectId, LoginUser user, Dtos.ProjectUpdateReq req) {
         Project p = requireOwned(projectId, user);
         if (req.name() != null) {
@@ -197,6 +316,14 @@ public class ProjectService {
             String v = cut(WorkflowModels.stripAiSections(req.backgroundOriginal()), 2000);
             p.setBackgroundOriginal(v);
             p.setBackground(v);
+        }
+        /* [v280] 剧本标签：null=不改；[] = 清空。
+           🔴 必须走 UpdateWrapper 显式 set：MyBatis-Plus 的 updateById 默认跳过 null 字段，
+           而「清空标签」的落库值正好是 null → 用 updateById 会**静默清不掉**（用户删完标签刷新又回来了）。 */
+        if (req.tags() != null) {
+            /* 落库与 AI 写入共用同一条路径（replaceTags），避免两套清洗口径 */
+            replaceTags(projectId, req.tags());
+            p.setTags(com.yingju.util.ScriptTags.toJson(om, req.tags()));
         }
         if (req.type() != null) {
             p.setType(req.type());
@@ -303,16 +430,18 @@ public class ProjectService {
         episodeMapper.delete(new LambdaQueryWrapper<Episode>().eq(Episode::getProjectId, projectId));
         scriptMapper.deleteById(projectId);
         storyboardMapper.deleteById(projectId);
-        /* [v120c] 项目级资产（project_id 归属，非用户资产库引用）存储对象同步删除 */
+        /* [v120c] 项目级资产（project_id 归属，非用户资产库引用）存储对象同步删除
+           [v274] 改成「先收集 URL，行删完再回收」—— 见下方 StorageGc 注释 */
         List<Asset> projAssets = assetMapper.selectList(new LambdaQueryWrapper<Asset>().eq(Asset::getProjectId, projectId));
         List<String> projAssetIds = new ArrayList<>();
+        List<String> assetStorageUrls = new ArrayList<>();
         for (Asset pa : projAssets) {
             projAssetIds.add(pa.getId());
-            deleteStorageQuiet(pa.getImageUrl());
+            assetStorageUrls.add(pa.getImageUrl());
             List<AssetImage> paImgs = assetImageMapper.selectList(new LambdaQueryWrapper<AssetImage>()
                     .eq(AssetImage::getAssetId, pa.getId()));
             for (AssetImage pi : paImgs) {
-                deleteStorageQuiet(pi.getImageUrl());
+                assetStorageUrls.add(pi.getImageUrl());
             }
         }
         if (!projAssetIds.isEmpty()) {
@@ -324,6 +453,18 @@ public class ProjectService {
                     .in(AssetImage::getAssetId, projAssetIds));
         }
         assetMapper.delete(new LambdaQueryWrapper<Asset>().eq(Asset::getProjectId, projectId));
+        /* [v274] 存储文件回收放在「行删完之后」：跨项目复用的资产共用同一个图片 URL，
+           此时若还有别的项目的资产行引用它，StorageGc 会跳过删除（否则另一部剧的图直接 404）。
+           先删行再回收也是这里顺带修掉的老 bug 方向 —— 回收失败不该影响行删除。 */
+        for (String url : assetStorageUrls) {
+            storageGc.deleteIfOrphan(url, null, projectId);
+        }
+        /* [v274] 分享链接连坐删除：否则 /s/旧码 仍能打开（虽然项目已不存在会 404，但孤儿行白占） */
+        shareLinkMapper.delete(new LambdaQueryWrapper<ShareLink>()
+                .eq(ShareLink::getProjectId, projectId));
+        /* [v274b] 版本快照连坐清理：快照 mediumtext 体积大，不删会留孤儿行占空间 */
+        contentVersionMapper.delete(new LambdaQueryWrapper<ContentVersion>()
+                .eq(ContentVersion::getProjectId, projectId));
         projectMapper.deleteById(projectId);
         return new Dtos.OkResp(true);
     }
@@ -332,7 +473,8 @@ public class ProjectService {
 
     /** GET /projects/{id}/episodes：批量拉取消除 N+1（对齐 v45 episodeListDto） */
     public Dtos.EpisodesResp listEpisodes(String projectId, LoginUser user) {
-        requireOwned(projectId, user);
+        /* [v274] 读接口 → VIEW */
+        requireVisible(projectId, user);
         List<Episode> eps = episodeMapper.selectList(new LambdaQueryWrapper<Episode>()
                 .eq(Episode::getProjectId, projectId)
                 .orderByAsc(Episode::getEpisodeNo)

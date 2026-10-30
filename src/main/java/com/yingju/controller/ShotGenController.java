@@ -6,6 +6,7 @@ import com.yingju.entity.Shot;
 import com.yingju.mapper.ShotMapper;
 import com.yingju.security.LoginUser;
 import com.yingju.security.UserContext;
+import com.yingju.service.ContentVersionService;
 import com.yingju.service.MediaKitAsrService;
 import com.yingju.service.ProjectService;
 import com.yingju.service.ShotGenService;
@@ -34,21 +35,28 @@ public class ShotGenController {
     private final MediaKitAsrService mediaKitAsrService;
     private final ShotMapper shotMapper;
     private final ProjectService projectService;
+    /* [v274b] 分镜生成会覆盖现有分镜 —— 生成前自动存版本快照 */
+    private final ContentVersionService contentVersionService;
 
     public ShotGenController(ShotGenService shotGenService, VideoReverseService videoReverseService,
                              ScriptGenOrchestrator scriptGenOrchestrator,
                              MediaKitAsrService mediaKitAsrService,
-                             ShotMapper shotMapper, ProjectService projectService) {
+                             ShotMapper shotMapper, ProjectService projectService,
+                             ContentVersionService contentVersionService) {
         this.shotGenService = shotGenService;
         this.videoReverseService = videoReverseService;
         this.scriptGenOrchestrator = scriptGenOrchestrator;
         this.mediaKitAsrService = mediaKitAsrService;
         this.shotMapper = shotMapper;
         this.projectService = projectService;
+        this.contentVersionService = contentVersionService;
     }
 
     @PostMapping("/shots/generate")
     public Dtos.ShotsGenResp generate(@RequestBody Dtos.ShotsGenReq req) {
+        /* [v274b] 生成前存档：分镜被整体重排后，旧分镜/镜头配置仍可回滚找回 */
+        contentVersionService.autoSnapshot(req.projectId(), ContentVersionService.KIND_STORYBOARD,
+                user(), "generate");
         return shotGenService.generate(user(), req);
     }
 

@@ -38,16 +38,25 @@ public class VisualStyleService {
         this.storage = storage;
     }
 
-    /** 列表：scope=system 取系统预设；scope=user 取当前用户自建 */
+    /** 列表：scope=system 取系统预设；scope=user 取当前用户自建；
+     *  [v280] scope=all 取「系统预设 + 我的自建」合并结果 ——
+     *  面板的分类 Tab（全部/真人/3D/2D/自定义）需要在**同一个列表**里按分类筛，
+     *  拆成两次请求再合并会让「全部」的数量与分类数量对不上（且多一次 RTT）。 */
     public Dtos.VisualStyleListResp list(LoginUser user, String scope) {
-        String sc = "system".equalsIgnoreCase(scope) ? "system" : "user";
-        LambdaQueryWrapper<VisualStyle> qw = new LambdaQueryWrapper<VisualStyle>()
-                .eq(VisualStyle::getScope, sc)
-                .orderByAsc(VisualStyle::getSortNo)
-                .orderByDesc(VisualStyle::getCreatedAt);
-        if ("user".equals(sc)) {
-            qw.eq(VisualStyle::getUserId, user.id());
+        String sc = "system".equalsIgnoreCase(scope) ? "system"
+                : "all".equalsIgnoreCase(scope) ? "all" : "user";
+        LambdaQueryWrapper<VisualStyle> qw = new LambdaQueryWrapper<>();
+        if ("all".equals(sc)) {
+            /* 系统风格（全体可见）+ 本人自建；绝不能带出别人的自建风格 */
+            qw.and(w -> w.eq(VisualStyle::getScope, "system")
+                    .or(o -> o.eq(VisualStyle::getScope, "user").eq(VisualStyle::getUserId, user.id())));
+        } else {
+            qw.eq(VisualStyle::getScope, sc);
+            if ("user".equals(sc)) {
+                qw.eq(VisualStyle::getUserId, user.id());
+            }
         }
+        qw.orderByAsc(VisualStyle::getSortNo).orderByDesc(VisualStyle::getCreatedAt);
         List<Dtos.VisualStyleDto> out = new ArrayList<>();
         for (VisualStyle s : styleMapper.selectList(qw)) {
             out.add(toDto(s));
@@ -69,6 +78,8 @@ public class VisualStyleService {
         s.setUserId(user.id());
         s.setScope("user");
         s.setName(name);
+        /* [v280] 用户自建也可选分类；不选 = 未分类（面板的「自定义」Tab 仍会列出它） */
+        s.setStyleCategory(normCategory(req.styleCategory()));
         s.setDefinition(req.definition() == null ? "" : req.definition().trim());
         s.setImageUrl(req.imageUrl() == null ? "" : req.imageUrl().trim());
         s.setSortNo(0);
@@ -171,8 +182,29 @@ public class VisualStyleService {
     }
 
     private Dtos.VisualStyleDto toDto(VisualStyle s) {
-        return new Dtos.VisualStyleDto(s.getId(), s.getScope(), s.getName(), nvl(s.getDefinition()),
-                nvl(s.getImageUrl()), s.getSortNo(), fmtCn(s.getCreatedAt()));
+        return new Dtos.VisualStyleDto(s.getId(), s.getScope(), nvl(s.getStyleCategory()), s.getName(),
+                nvl(s.getDefinition()), nvl(s.getImageUrl()), s.getSortNo(), fmtCn(s.getCreatedAt()));
+    }
+
+    /** [v280] 分类归一化：只认 真人 / 3D / 2D，其余（含 null、空格、错别字）一律按未分类存空串。
+     *  为什么要在后端再归一化一次：前端下拉可以被绕过（接口直调），脏分类会让筛选 Tab
+     *  凭空多出一个「真入」「3d」之类的幽灵分类，用户点了永远是空的。 */
+    public static String normCategory(String raw) {
+        String v = raw == null ? "" : raw.trim();
+        if (v.isEmpty()) {
+            return "";
+        }
+        String low = v.toLowerCase().replace("三维", "3d").replace("２", "2");
+        if ("真人".equals(v) || "real".equals(low) || "photoreal".equals(low)) {
+            return "真人";
+        }
+        if ("3d".equals(low)) {
+            return "3D";
+        }
+        if ("2d".equals(low)) {
+            return "2D";
+        }
+        return "";
     }
 
     private static String fmtCn(Date d) {

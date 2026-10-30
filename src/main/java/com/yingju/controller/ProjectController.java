@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
@@ -44,9 +45,15 @@ public class ProjectController {
 
     /* ---------------- /projects ---------------- */
 
+    /** [v274] 支持搜索/筛选/排序；参数全为可选，不传时等价于「按创建时间倒序的我的项目」 */
     @GetMapping("/projects")
-    public Dtos.ProjectsResp listProjects() {
-        return projectService.listMine(user());
+    public Dtos.ProjectsResp listProjects(
+            @RequestParam(value = "keyword", required = false) String keyword,
+            @RequestParam(value = "status", required = false) String status,
+            @RequestParam(value = "type", required = false) String type,
+            @RequestParam(value = "sort", required = false) String sort,
+            @RequestParam(value = "order", required = false) String order) {
+        return projectService.listMine(user(), keyword, status, type, sort, order);
     }
 
     @PostMapping("/projects")
@@ -57,6 +64,25 @@ public class ProjectController {
     @GetMapping("/projects/{id}")
     public Dtos.ProjectResp getProject(@PathVariable("id") String id) {
         return projectService.detail(id, user());
+    }
+
+    /**
+     * [v274] GET /projects/{id}/access：我对该项目的权限等级。
+     *
+     * <p>单独开一个轻量端点而不是塞进 {@link Dtos.ProjectDto}：那个 record 有 4 处构造点，
+     * 加字段漏一处就会静默丢值（历史上已经因此踩过）。前端进页面拉一次即可，
+     * 用来把「只读成员看得见但点不了」的按钮直接隐藏，而不是等他点出 403。
+     */
+    @GetMapping("/projects/{id}/access")
+    public java.util.Map<String, Object> projectAccess(@PathVariable("id") String id) {
+        LoginUser u = user();
+        com.yingju.security.ProjectPerm perm = projectService.permOf(id, u);
+        return java.util.Map.of(
+                "perm", perm.name(),
+                "canView", perm.atLeast(com.yingju.security.ProjectPerm.VIEW),
+                "canReview", perm.atLeast(com.yingju.security.ProjectPerm.REVIEW),
+                "canEdit", perm.atLeast(com.yingju.security.ProjectPerm.EDIT),
+                "canManage", perm.atLeast(com.yingju.security.ProjectPerm.MANAGE));
     }
 
     @PutMapping("/projects/{id}")
