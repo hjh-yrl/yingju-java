@@ -13,6 +13,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
@@ -117,6 +118,32 @@ public class MinioStorageService implements StorageService {
     @Override
     public String publicUrl(String path) {
         return publicBase + "/" + path;
+    }
+
+    /**
+     * [v282] 流式上传：成片动辄数百 MB，原 put(byte[]) 会先整块读进堆再 new ByteArrayInputStream 包一层，
+     * 并发两个渲染就直接把堆吃穿。这里直接把文件流交给 SDK，堆占用与文件大小无关。
+     * <p>{@code objectSize} 必须准确（调用方给 {@code Files.size()}）：已知大小时 partSize 传 -1 让 SDK 自动分片；
+     * 空文件（size=0）SDK 不接受 0 长度流，单独走一次空对象写入。
+     */
+    @Override
+    public String putStream(String path, InputStream in, long size, String contentType) {
+        String ct = contentType == null || contentType.isBlank() ? "application/octet-stream" : contentType;
+        if (size <= 0) {
+            return put(path, new byte[0], ct);
+        }
+        try {
+            client.putObject(PutObjectArgs.builder()
+                    .bucket(bucket)
+                    .object(path)
+                    .stream(in, size, -1)
+                    .contentType(ct)
+                    .build());
+            return publicUrl(path);
+        } catch (Exception e) {
+            log.error("[MinIO] 流式上传失败 path={} size={} err={}", path, size, e.toString());
+            throw new RuntimeException("MinIO 存储上传失败", e);
+        }
     }
 
     @Override

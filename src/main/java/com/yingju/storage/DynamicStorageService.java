@@ -8,6 +8,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
+import java.io.InputStream;
+
 /**
  * [v120b] 动态存储分发：平台唯一 StorageService Bean（@Primary）。
  *  - 读取 sys_storage_config（后台可配置）决定 type=local|minio，路由到对应实现；
@@ -81,6 +83,12 @@ public class DynamicStorageService implements StorageService {
     @Override
     public String put(String path, byte[] data, String contentType) {
         return active.put(path, data, contentType);
+    }
+
+    /** [v282] 流式上传转交当前生效实现（大文件不再整块进堆） */
+    @Override
+    public String putStream(String path, InputStream in, long size, String contentType) {
+        return active.putStream(path, in, size, contentType);
     }
 
     @Override

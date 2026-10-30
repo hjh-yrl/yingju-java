@@ -5,8 +5,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Base64;
 import java.util.Locale;
 
@@ -36,6 +38,27 @@ public class LocalStorageService implements StorageService {
         try {
             Files.createDirectories(target.getParent());
             Files.write(target, data);
+            return publicUrl(path);
+        } catch (IOException e) {
+            log.error("本地文件写入失败 path={}", path, e);
+            throw new RuntimeException("存储服务异常", e);
+        }
+    }
+
+    /**
+     * [v282] 流式写入（成片等大文件走这里，避免整块 byte[] 进堆）。
+     * 🔴 REPLACE_EXISTING 必须显式加：{@link Files#copy} 默认「目标已存在即抛 FileAlreadyExistsException」，
+     * 而上面 put() 用的 {@link Files#write} 默认是覆盖——漏这个参数等于悄悄改变同名文件上传的语义。
+     */
+    @Override
+    public String putStream(String path, InputStream in, long size, String contentType) {
+        Path target = baseDir.resolve(path).normalize();
+        if (!target.startsWith(baseDir)) {
+            throw new IllegalArgumentException("非法存储路径: " + path);
+        }
+        try {
+            Files.createDirectories(target.getParent());
+            Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
             return publicUrl(path);
         } catch (IOException e) {
             log.error("本地文件写入失败 path={}", path, e);

@@ -1,5 +1,7 @@
 package com.yingju.storage;
 
+import java.io.InputStream;
+
 /**
  * 对象存储抽象：OSS 后置，本地实现先行（见 LocalStorageService）。
  * 语义对齐线上 Supabase Storage（persistImageToStorage / upload-image 的 bucket: assets）。
@@ -8,6 +10,17 @@ public interface StorageService {
 
     /** 保存文件对象，返回可公网访问的完整 URL */
     String put(String path, byte[] data, String contentType);
+
+    /**
+     * [v282] 流式保存：大文件（成片可达数百 MB）不要再整块进堆。
+     * <p><b>约定：</b>
+     * <ul>
+     *   <li>{@code size} 必须是准确字节数（调用方用 {@code Files.size()} 取），传 -1 会退化为不可分片上传；</li>
+     *   <li><b>实现方不关闭 {@code in}</b>，由调用方 try-with-resources 管理——
+     *       谁开的流谁关，避免多层实现重复关闭或遗漏。</li>
+     * </ul>
+     */
+    String putStream(String path, InputStream in, long size, String contentType);
 
     /** 由存储内路径生成公网 URL（不校验存在性） */
     String publicUrl(String path);

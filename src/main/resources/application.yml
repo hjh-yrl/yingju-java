@@ -36,8 +36,15 @@ spring:
     password: ${MYSQL_PWD:}
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
-      maximum-pool-size: 20
-      minimum-idle: 2
+      # [v282] 池参数显式化。原只有 20/2，缺超时与泄漏检测：
+      # - connection-timeout 默认 30s，池被打满时请求会干等半分钟才报错 → 提前到 5s 快速失败
+      #   （先跑一周观察，确认没有慢事务被这次改动"变成报错"再考虑收紧到 3s）
+      # - leak-detection-threshold 只打 WARN 日志、不阻断业务，能直接暴露「借了连接不还」的位置
+      # - 20→30：单实例连接数仍远低于 MySQL max_connections(151)；多实例部署时按 实例数×30 预留
+      maximum-pool-size: 30
+      minimum-idle: 10
+      connection-timeout: 5000
+      leak-detection-threshold: 20000
   data:
     redis:
       host: ${REDIS_HOST:localhost}

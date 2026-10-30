@@ -26,6 +26,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -215,6 +216,17 @@ public class RenderService {
         }
         if ("rendering".equals(o.getStatus())) {
             throw ApiException.badRequest("该成片正在合成，请稍后再删除");
+        }
+        /* [v282] 原实现只删本地磁盘（localFileFor），而 MinIO 模式下 localFileFor 对公网 URL 返回 null
+           → 存储对象永久残留：界面删掉了、空间不减、旧链接仍能被任何人访问（隐私 + 成本双泄漏）。
+           改为走 storage.delete(url)：本地实现删文件、MinIO 实现 removeObject。
+           下面的本地兜底保留：publicBase 配错时 LocalStorageService.delete 会返回 false，兜底还能删掉。 */
+        if (o.getUrl() != null && !o.getUrl().isBlank()) {
+            try {
+                storage.delete(o.getUrl());
+            } catch (Exception e) {
+                log.warn("[render] 删除成片存储对象失败 url={}: {}", o.getUrl(), e.getMessage());
+            }
         }
         String local = localFileFor(o.getUrl());
         if (local != null) {
@@ -422,9 +434,17 @@ public class RenderService {
             return;
         }
         try {
-            byte[] data = Files.readAllBytes(Paths.get(outFile));
+            /* [v282] 流式上传。原实现在这里 Files.readAllBytes(整个成片) → storage.put(byte[])：
+               500MB 成片先整块进堆，MinIO 侧再包一层 ByteArrayInputStream，两个并发渲染就是 1GB+，
+               这是「两个大视频同时传就把服务撑爆」的直接原因。
+               改为把文件流交给 putStream，堆占用与成片大小无关。
+               ⚠️ 必须 try-with-resources：流不关的话 Windows 下后面的 cleanupWorkDir 删不掉文件，磁盘只涨不降。 */
+            Path outPath = Paths.get(outFile);
             String path = "render/" + projectId + "_" + (episodeNo == null ? 0 : episodeNo) + "_" + outputId + ".mp4";
-            String url = storage.put(path, data, "video/mp4");
+            String url;
+            try (InputStream fileIn = Files.newInputStream(outPath)) {
+                url = storage.putStream(path, fileIn, Files.size(outPath), "video/mp4");
+            }
             int durMs = probeDurationMs(outFile);
             outputMapper.update(null, new LambdaUpdateWrapper<RenderOutput>()
                     .set(RenderOutput::getUrl, url)
