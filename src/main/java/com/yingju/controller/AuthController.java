@@ -52,6 +52,37 @@ public class AuthController {
         return request.getRemoteAddr();
     }
 
+    /* ---------------- [v292] 邮箱验证码 / 邮箱注册 / 统一登录 / 改绑邮箱 ---------------- */
+
+    @PostMapping("/auth/send-email-code")
+    public Dtos.SendCodeResp sendEmailCode(@RequestBody Dtos.SendCodeReq req, HttpServletRequest request) {
+        return authService.sendEmailCode(req.email(), req.scene(), clientIp(request));
+    }
+
+    @PostMapping("/auth/register-by-email")
+    public Dtos.AuthResp registerByEmail(@RequestBody Dtos.RegisterByEmailReq req) {
+        return authService.registerByEmail(req.phone(), req.email(), req.code(), req.password());
+    }
+
+    /** 一个输入框吃 邮箱 / 手机号 / 用户名，后端按格式判别 */
+    @PostMapping("/auth/login-by-account")
+    public Dtos.AuthResp loginByAccount(@RequestBody Dtos.LoginByAccountReq req) {
+        return authService.loginByAccount(req.account(), req.password());
+    }
+
+    /** [v292] 邮箱找回密码（替代短信找回；短信入口仍保留以兼容旧页面） */
+    @PostMapping("/auth/reset-password-by-email")
+    public Dtos.OkResp resetPasswordByEmail(@RequestBody Dtos.ResetPwdByEmailReq req) {
+        authService.resetPasswordByEmail(req.email(), req.code(), req.newPassword());
+        return new Dtos.OkResp(true);
+    }
+
+    /** 个人中心改绑邮箱（需登录态，未加入免鉴权白名单） */
+    @PostMapping("/auth/update-email")
+    public Dtos.UserDto updateEmail(@RequestBody Dtos.UpdateEmailReq req) {
+        return authService.updateEmail(current().id(), req.email());
+    }
+
     @PostMapping("/auth/register-by-phone")
     public Dtos.AuthResp registerByPhone(@RequestBody Dtos.RegisterByPhoneReq req) {
         return authService.registerByPhone(req.phone(), req.code(), req.password());

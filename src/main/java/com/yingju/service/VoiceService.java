@@ -9,6 +9,7 @@ import com.yingju.mapper.ModelCatalogMapper;
 import com.yingju.mapper.ShotMapper;
 import com.yingju.security.LoginUser;
 import com.yingju.storage.StorageService;
+import com.yingju.util.MediaBin;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -82,7 +83,7 @@ public class VoiceService {
         this.gateway = gateway;
         this.storage = storage;
         this.billing = billing;
-        this.ffmpegBin = ffmpegBin;
+        this.ffmpegBin = MediaBin.resolve(ffmpegBin);
         this.uploadsDir = uploadsDir;
     }
 

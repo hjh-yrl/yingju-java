@@ -55,10 +55,13 @@ public class AuthService {
     private final SmsSender smsSender;
     private final SmsProperties smsProps;
     private final SmsAttemptRecorder attemptRecorder;
+    /** [v292] 邮箱验证码（发码/核销/限流都在它里面，与短信那套口径一致） */
+    private final VerifyCodeService verifyCodeService;
 
     public AuthService(UserMapper userMapper, TenantMapper tenantMapper, SessionMapper sessionMapper,
                        SmsCodeMapper smsCodeMapper, PointsTransactionMapper pointsTransactionMapper,
-                       SmsSender smsSender, SmsProperties smsProps, SmsAttemptRecorder attemptRecorder) {
+                       SmsSender smsSender, SmsProperties smsProps, SmsAttemptRecorder attemptRecorder,
+                       VerifyCodeService verifyCodeService) {
         this.userMapper = userMapper;
         this.tenantMapper = tenantMapper;
         this.sessionMapper = sessionMapper;
@@ -67,6 +70,7 @@ public class AuthService {
         this.smsSender = smsSender;
         this.smsProps = smsProps;
         this.attemptRecorder = attemptRecorder;
+        this.verifyCodeService = verifyCodeService;
     }
 
     /* ---------------- 短信 ---------------- */
@@ -169,6 +173,160 @@ public class AuthService {
         return issueSessionAndResp(user);
     }
 
+    /* ---------------- [v292] 邮箱验证码 / 邮箱注册 / 统一登录 / 改绑邮箱 ---------------- */
+
+    /**
+     * 发邮箱验证码。
+     *
+     * <p>两个场景各自先挡掉一种无效请求，避免「白跑一趟 + 白占一次发信配额」：
+     * <ul>
+     *   <li>register：邮箱已注册 → 直接让他去登录；</li>
+     *   <li>reset：邮箱没注册 → 告诉他还没注册（口径与手机号找回一致）。</li>
+     * </ul>
+     */
+    public Dtos.SendCodeResp sendEmailCode(String email, String scene, String ip) {
+        String mail = VerifyCodeService.normalizeEmail(email);
+        if (!VerifyCodeService.isEmail(mail)) {
+            throw ApiException.badRequest("请输入正确的邮箱地址");
+        }
+        String sc = scene == null || scene.isBlank() ? "register" : scene.trim();
+        boolean exists = userMapper.selectOne(new LambdaQueryWrapper<User>().eq(User::getEmail, mail)) != null;
+        if ("register".equals(sc) && exists) {
+            throw ApiException.badRequest("该邮箱已注册，请直接登录");
+        }
+        if ("reset".equals(sc) && !exists) {
+            throw ApiException.notFound("该邮箱尚未注册");
+        }
+        return verifyCodeService.issueEmail(mail, sc, ip);
+    }
+
+    /**
+     * [v292] 邮箱找回密码。
+     *
+     * <p>注册已改成邮箱验证码、短信通道只剩这一个用途，所以找回密码也一并改到邮箱 ——
+     * 否则「注册收邮件、找回收短信」对用户是两套心智，而短信通道多半还没配真实 provider。
+     */
+    @Transactional
+    public void resetPasswordByEmail(String email, String code, String newPassword) {
+        String mail = VerifyCodeService.normalizeEmail(email);
+        if (!VerifyCodeService.isEmail(mail)) {
+            throw ApiException.badRequest("请输入正确的邮箱地址");
+        }
+        User user = userMapper.selectOne(new LambdaQueryWrapper<User>().eq(User::getEmail, mail));
+        if (user == null) {
+            throw ApiException.notFound("该邮箱尚未注册");
+        }
+        if (newPassword == null || newPassword.length() < 6) {
+            throw ApiException.badRequest("新密码至少 6 位");
+        }
+        verifyCodeService.markUsed(verifyCodeService.consumeEmail(mail, code));
+        user.setPasswordHash(Secure.hashPassword(newPassword));
+        userMapper.updateById(user);
+        /* 密码都换了，旧登录态必须立刻失效 —— 否则拿到旧 token 的人依然能用这个账号 */
+        killSessions(user.getId());
+        log.info("[v292] 用户通过邮箱重置密码 userId={}", user.getId());
+    }
+
+    /** 把某用户的全部会话清掉（改密/重置密码后调用） */
+    private void killSessions(String userId) {
+        sessionMapper.delete(new LambdaQueryWrapper<Session>().eq(Session::getUserId, userId));
+    }
+
+    /**
+     * [v292] 邮箱注册：手机号 + 邮箱 + 邮箱验证码 + 密码。
+     *
+     * <p>手机号与邮箱都必填且各自唯一 —— 用户要求「可以用手机号登录，也可以用邮箱登录」，
+     * 少填任何一个都会让其中一种登录方式用不了。
+     */
+    @Transactional
+    public Dtos.AuthResp registerByEmail(String phone, String email, String code, String password) {
+        String phoneNo = phone == null ? "" : phone.trim();
+        String mail = VerifyCodeService.normalizeEmail(email);
+        if (!PHONE.matcher(phoneNo).matches()) {
+            throw ApiException.badRequest("请输入正确的手机号");
+        }
+        if (!VerifyCodeService.isEmail(mail)) {
+            throw ApiException.badRequest("请输入正确的邮箱地址");
+        }
+        if (code == null || code.isBlank()) {
+            throw ApiException.badRequest("请输入邮箱验证码");
+        }
+        if (password == null || password.length() < 6) {
+            throw ApiException.badRequest("密码至少 6 位");
+        }
+        if (userMapper.selectOne(new LambdaQueryWrapper<User>().eq(User::getPhone, phoneNo)) != null) {
+            throw ApiException.badRequest("该手机号已注册，请直接登录");
+        }
+        if (userMapper.selectOne(new LambdaQueryWrapper<User>().eq(User::getEmail, mail)) != null) {
+            throw ApiException.badRequest("该邮箱已注册，请直接登录");
+        }
+        // 核销验证码（consumeEmail 内部已做失败计数，达上限会作废）
+        verifyCodeService.markUsed(verifyCodeService.consumeEmail(mail, code));
+
+        String suffix = phoneNo.substring(phoneNo.length() - 4);
+        String username = "u_" + suffix + "_" + randomAlnum(4);
+        User user = newUser(username, Secure.hashPassword(password), "用户" + suffix, phoneNo, mail, 1);
+        return issueSessionAndResp(user);
+    }
+
+    /**
+     * [v292] 统一登录：一个输入框同时接受 邮箱 / 手机号 / 用户名。
+     *
+     * <p>判别规则就三条，不做花哨猜测：
+     * 含 {@code @} → 邮箱；11 位合法手机号 → 手机号；其余 → 用户名。
+     * 这样老用户（只有手机号）、新用户（有邮箱）、还有当年用用户名注册的账号，
+     * 在同一个登录框里都能进，不必让用户先去想「我这个号当初是用什么注册的」。
+     */
+    public Dtos.AuthResp loginByAccount(String account, String password) {
+        String acc = account == null ? "" : account.trim();
+        if (acc.isEmpty() || password == null || password.isEmpty()) {
+            throw new ApiException(401, "账号或密码错误");
+        }
+        LambdaQueryWrapper<User> q = new LambdaQueryWrapper<>();
+        if (acc.contains("@")) {
+            q.eq(User::getEmail, acc.toLowerCase());
+        } else if (PHONE.matcher(acc).matches()) {
+            q.eq(User::getPhone, acc);
+        } else {
+            q.eq(User::getUsername, acc);
+        }
+        User user = userMapper.selectOne(q);
+        if (user == null || !Secure.verifyPassword(password, user.getPasswordHash())) {
+            /* 统一文案：不区分「账号不存在」和「密码错」，避免被用来枚举哪些邮箱/手机号已注册 */
+            throw new ApiException(401, "账号或密码错误");
+        }
+        return doLogin(user);
+    }
+
+    /**
+     * [v292] 个人中心改绑邮箱（按用户明确要求：直接保存，不走验证码）。
+     *
+     * <p>没有验证码这一道，改绑后的邮箱会被标记为「未验证」（email_verified=0）：
+     * 现在不影响任何功能，但将来若要收紧「未验证的邮箱不能用于找回密码」，有据可依。
+     */
+    @Transactional
+    public Dtos.UserDto updateEmail(String userId, String email) {
+        String mail = VerifyCodeService.normalizeEmail(email);
+        if (!VerifyCodeService.isEmail(mail)) {
+            throw ApiException.badRequest("请输入正确的邮箱地址");
+        }
+        User user = userMapper.selectById(userId);
+        if (user == null) {
+            throw ApiException.authExpired();
+        }
+        if (mail.equals(VerifyCodeService.normalizeEmail(user.getEmail()))) {
+            return tenantDto(user);
+        }
+        if (userMapper.selectOne(new LambdaQueryWrapper<User>().eq(User::getEmail, mail)) != null) {
+            throw ApiException.badRequest("该邮箱已被其他账号使用");
+        }
+        user.setEmail(mail);
+        user.setEmailVerified(0);
+        userMapper.updateById(user);
+        log.info("[v292] 用户改绑邮箱 userId={} email={}", userId, mail);
+        return tenantDto(userMapper.selectById(userId));
+    }
+
     @Transactional
     public Dtos.AuthResp register(String username, String password, String nickname) {
         if (username == null || username.trim().isEmpty() || password == null) {
@@ -187,12 +345,24 @@ public class AuthService {
     }
 
     private User newUser(String username, String hash, String nickname, String phone) {
+        return newUser(username, hash, nickname, phone, null, 0);
+    }
+
+    /**
+     * [v292] 带邮箱的建号。
+     *
+     * <p>emailVerified：邮箱注册走验证码 → 1；用户名/手机号注册没有邮箱 → 0。
+     */
+    private User newUser(String username, String hash, String nickname, String phone,
+                         String email, int emailVerified) {
         User user = new User();
         user.setId(Secure.uuid());
         user.setUsername(username);
         user.setPasswordHash(hash);
         user.setNickname(nickname);
         user.setPhone(phone);
+        user.setEmail(email);
+        user.setEmailVerified(emailVerified);
         Tenant tenant = tenantMapper.selectOne(new LambdaQueryWrapper<Tenant>().eq(Tenant::getName, DEFAULT_TENANT));
         user.setTenantId(tenant == null ? null : tenant.getId());
         user.setRole("user");
@@ -281,6 +451,8 @@ public class AuthService {
         smsCodeMapper.updateById(sms);
         user.setPasswordHash(Secure.hashPassword(newPassword));
         userMapper.updateById(user);
+        /* [v292] 与邮箱找回同一口径：密码换了，旧会话立刻失效 */
+        killSessions(user.getId());
     }
 
     @Transactional

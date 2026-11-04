@@ -110,7 +110,11 @@ public final class Mappers {
                 tenantName == null || tenantName.isBlank() ? "个人空间" : tenantName,
                 u.getRole(), u.getCredits(), u.getMemberLevel(),
                 u.getNickname() == null || u.getNickname().isBlank() ? u.getUsername() : u.getNickname(),
-                Secure.fmtCn(u.getCreatedAt()));
+                Secure.fmtCn(u.getCreatedAt()),
+                /* [v292] 手机号与邮箱：个人信息页展示/编辑用 */
+                u.getPhone(),
+                u.getEmail(),
+                u.getEmailVerified() != null && u.getEmailVerified() == 1);
     }
 
     /**

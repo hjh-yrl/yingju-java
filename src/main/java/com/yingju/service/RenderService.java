@@ -20,6 +20,7 @@ import com.yingju.mapper.SceneMapper;
 import com.yingju.mapper.ShotMapper;
 import com.yingju.security.LoginUser;
 import com.yingju.storage.StorageService;
+import com.yingju.util.MediaBin;
 import com.yingju.util.Secure;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -112,8 +113,8 @@ public class RenderService {
         this.storage = storage;
         this.om = om;
         this.claimer = claimer;
-        this.ffmpegBin = ffmpegBin;
-        this.ffprobeBin = ffprobeBin;
+        this.ffmpegBin = MediaBin.resolve(ffmpegBin);
+        this.ffprobeBin = MediaBin.resolve(ffprobeBin);
         this.uploadsDir = uploadsDir;
         this.inlineSubmit = inlineSubmit;
         this.dispatchEnabled = dispatchEnabled;
@@ -130,6 +131,23 @@ public class RenderService {
     @jakarta.annotation.PostConstruct
     public void logRenderCapability() {
         log.info("[render] 本进程执行渲染={} 运行渲染调度={}", inlineSubmit, dispatchEnabled);
+        /* [v287] ffmpeg / ffprobe 启动自检。
+           🔴 为什么要在这里做：2026-10-30 云端配置没生效 → 吃到 Windows 默认路径，直到用户点
+           「跳舞复刻」才炸，报的还是「请重新点一次生成」（重试永远失败）。启动就验一次，
+           坏了在日志第一屏就能看见，不用等用户来投诉。 */
+        String ff = MediaBin.describe(ffmpegBin);
+        if (ff == null) {
+            log.error("[render] ⚠ ffmpeg 不可用（{}）：成片合成、参考视频转码、封面抽帧、音轨处理全部会失败。"
+                    + "请确认 yingju.render.ffmpeg-bin 指向本机真实存在且可执行的文件。", ffmpegBin);
+        } else {
+            log.info("[render] ffmpeg 可用（{}）：{}", ffmpegBin, ff);
+        }
+        String fp = MediaBin.describe(ffprobeBin);
+        if (fp == null) {
+            log.error("[render] ⚠ ffprobe 不可用（{}）：视频时长/分辨率探测会失败，请确认 yingju.render.ffprobe-bin。", ffprobeBin);
+        } else {
+            log.info("[render] ffprobe 可用（{}）：{}", ffprobeBin, fp);
+        }
     }
 
     /**

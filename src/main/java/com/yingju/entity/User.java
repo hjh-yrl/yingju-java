@@ -19,6 +19,10 @@ public class User {
     private String passwordHash;
     private String nickname;
     private String phone;
+    /** [v292] 邮箱（注册/登录用，唯一；历史用户为 null） */
+    private String email;
+    /** [v292] 1=经验证码验证过；0=历史数据或个人中心直接改（用户要求改绑不验证） */
+    private Integer emailVerified;
     private String tenantId;
     /** user / tenant_admin / admin */
     private String role;

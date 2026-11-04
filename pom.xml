@@ -34,6 +34,13 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-validation</artifactId>
         </dependency>
+        <!-- [v292] 邮件：注册验证码走邮箱。只借 starter 把 jakarta.mail 拉进来，
+             实际发信不用自动配置的 JavaMailSender —— 邮局参数存在 sys_mail_config 表里、
+             后台改完要即时生效，所以由 MailConfigService 按当前配置动态建 Session。 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-mail</artifactId>
+        </dependency>
         <!-- Redis：本阶段用于缓存/限频（与会话滑动续期并行演进）；未启动 Redis 不影响启动 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

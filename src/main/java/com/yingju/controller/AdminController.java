@@ -34,15 +34,19 @@ public class AdminController {
     private final VolcAssetService volcAssetService;
     /* [v162e-4] 系统配置（生图并发度 / 上游密钥并发度，后台可改、热生效） */
     private final SysConfigService sysConfigService;
+    /* [v292] 邮件服务配置（注册验证码走邮箱，参数后台可改、热生效） */
+    private final com.yingju.mail.MailAdminService mailAdminService;
 
     public AdminController(AdminCatalogService catalogService, AdminOpsService opsService,
                            ModelFrontService modelFrontService, VolcAssetService volcAssetService,
-                           SysConfigService sysConfigService) {
+                           SysConfigService sysConfigService,
+                           com.yingju.mail.MailAdminService mailAdminService) {
         this.catalogService = catalogService;
         this.opsService = opsService;
         this.modelFrontService = modelFrontService;
         this.volcAssetService = volcAssetService;
         this.sysConfigService = sysConfigService;
+        this.mailAdminService = mailAdminService;
     }
 
     /* ---------------- tenants ---------------- */
@@ -379,6 +383,27 @@ public class AdminController {
     public Dtos.StorageConfigGetResp storageConfig() {
         guard();
         return opsService.storageConfig();
+    }
+
+    /* ---------------- [v292] 邮件服务配置（后台系统设置 → 邮件服务） ---------------- */
+
+    @GetMapping("/admin/mail-config")
+    public Dtos.MailConfigGetResp mailConfig() {
+        guard();
+        return mailAdminService.get();
+    }
+
+    @PutMapping("/admin/mail-config")
+    public Dtos.MailConfigSaveResp saveMailConfig(@RequestBody Dtos.MailConfigSaveReq req) {
+        LoginUser u = guard();
+        return mailAdminService.save(u.id(), req);
+    }
+
+    /** 发送自检邮件：唯一能验证「服务器/端口/加密方式/授权码」四项真对得上的手段 */
+    @PostMapping("/admin/mail-config/test")
+    public Dtos.OkResp testMailConfig(@RequestBody(required = false) Dtos.MailTestReq req) {
+        guard();
+        return mailAdminService.test(req == null ? null : req.to());
     }
 
     @PutMapping("/admin/storage-config")

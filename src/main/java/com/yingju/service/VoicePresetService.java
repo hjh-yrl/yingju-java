@@ -7,6 +7,7 @@ import com.yingju.entity.VoicePreset;
 import com.yingju.mapper.VoicePresetMapper;
 import com.yingju.storage.StorageService;
 import com.yingju.util.AudioNormalizer;
+import com.yingju.util.MediaBin;
 import com.yingju.util.Secure;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -50,8 +51,8 @@ public class VoicePresetService {
                               @Value("${yingju.render.ffmpeg-bin:./ffmpeg/bin/ffmpeg.exe}") String ffmpegBin) {
         this.mapper = mapper;
         this.storage = storage;
-        this.ffprobeBin = ffprobeBin;
-        this.ffmpegBin = ffmpegBin;
+        this.ffprobeBin = MediaBin.resolve(ffprobeBin);
+        this.ffmpegBin = MediaBin.resolve(ffmpegBin);
     }
 
     /** 用户端：只返回启用且有音频的，按 sortNo 升序（同序按创建时间，保证顺序稳定）。 */

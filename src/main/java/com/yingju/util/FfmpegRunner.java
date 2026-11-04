@@ -46,13 +46,16 @@ public final class FfmpegRunner {
      * @throws FfmpegException 启动失败、超时或读流异常
      */
     public static Result run(String bin, List<String> args, long timeoutSec) {
-        ProcessBuilder pb = new ProcessBuilder(buildCommand(bin, args));
+        /* [v287] 统一在这里校正可执行文件路径（见 MediaBin 类注释：云端就是被 Windows 默认值坑的）。
+           配置指向的文件真实存在时（本地开发恒成立）原样返回 → 对现有行为零影响。 */
+        String exe = MediaBin.resolve(bin);
+        ProcessBuilder pb = new ProcessBuilder(buildCommand(exe, args));
         pb.redirectErrorStream(true);
         Process p;
         try {
             p = pb.start();
         } catch (IOException e) {
-            throw new FfmpegException("ffmpeg 启动失败（" + bin + "）：" + e.getMessage(), -1);
+            throw new FfmpegException("ffmpeg 启动失败（" + exe + "）：" + e.getMessage(), -1);
         }
 
         /* 🔴 关键：必须**并发**排空输出流，否则见类注释里的死锁说明 */

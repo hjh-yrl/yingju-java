@@ -64,69 +64,11 @@ public class PackagesService {
         return new Dtos.PackagesResp(list);
     }
 
-    public Dtos.OrderResp order(LoginUser user, String packageId) {
-        Package pkg = packageId == null ? null : packageMapper.selectById(packageId);
-        if (pkg == null) {
-            throw ApiException.notFound("套餐不存在");
-        }
-        if (pkg.getStatus() == null || !"enabled".equals(pkg.getStatus())) {
-            throw ApiException.badRequest("套餐已下架，请选择其他套餐");
-        }
-        /* 实付 = 套餐价 × 活动折扣 × 会员折扣 */
-        BigDecimal pkgDiscount = pkg.getDiscount() == null ? BigDecimal.ONE : pkg.getDiscount();
-        BigDecimal levelDiscount = BigDecimal.ONE;
-        MemberLevel lvl = user.memberLevel() == null ? null : memberLevelMapper.selectOne(
-                new LambdaQueryWrapper<MemberLevel>().eq(MemberLevel::getLevel, user.memberLevel()).last("limit 1"));
-        if (lvl != null && lvl.getDiscount() != null) {
-            levelDiscount = lvl.getDiscount();
-        }
-        BigDecimal price = pkg.getPrice() == null ? BigDecimal.ZERO : pkg.getPrice();
-        BigDecimal actual = price.multiply(pkgDiscount).multiply(levelDiscount).setScale(2, RoundingMode.HALF_UP);
-
-        int credits = (pkg.getCredits() == null ? 0 : pkg.getCredits())
-                + (pkg.getBonusCredits() == null ? 0 : pkg.getBonusCredits());
-        /* [v187][bugfix-同族加固] 🔴 加积分必须**原子自增 + 回读**：
-           原写法「读旧值 → 加 → 整值写回」并发下会**静默丢积分**（同一用户同时买两个套餐 /
-           点了两次 → 后写覆盖前写 → 少加一份，且不报错）。与扣费同一根因：运算下沉到 SQL。 */
-        userMapper.update(null, new LambdaUpdateWrapper<User>()
-                .setSql("credits = credits + " + credits)
-                .eq(User::getId, user.id()));
-        User after = userMapper.selectById(user.id());
-        int newBalance = after == null || after.getCredits() == null ? credits : after.getCredits();
-
-        Date now = new Date();
-        RechargeOrder order = new RechargeOrder();
-        order.setId(Secure.uuid());
-        order.setUserId(user.id());
-        order.setPackageId(pkg.getId());
-        order.setOriginalPrice(price);
-        order.setActualPrice(actual);
-        order.setCredits(pkg.getCredits() == null ? 0 : pkg.getCredits());
-        order.setBonusCredits(pkg.getBonusCredits() == null ? 0 : pkg.getBonusCredits());
-        order.setStatus("paid");
-        order.setCreatedAt(now);
-        orderMapper.insert(order);
-
-        PointsTransaction tx = new PointsTransaction();
-        tx.setId(Secure.uuid());
-        tx.setUserId(user.id());
-        tx.setType("recharge");
-        tx.setCredits(BigDecimal.valueOf(credits));
-        tx.setProjectId("-");
-        tx.setNodeName("充值·" + pkg.getName());
-        tx.setModelName("-");
-        tx.setTokens(0);
-        tx.setBalanceAfter(BigDecimal.valueOf(newBalance));
-        tx.setStatus("success");
-        tx.setCreatedAt(now);
-        txMapper.insert(tx);
-
-        int sales = pkg.getSalesCount() == null ? 0 : pkg.getSalesCount();
-        packageMapper.update(null, new LambdaUpdateWrapper<Package>()
-                .set(Package::getSalesCount, sales + 1)
-                .eq(Package::getId, pkg.getId()));
-        return new Dtos.OrderResp(newBalance, credits, actual);
-    }
+    /* [v293] 原 `Dtos.OrderResp order(LoginUser, String)` 已删除。
+       它做的事是「白送」：写一条 status='paid' 的充值订单 + 直接给 users.credits 加数 + 写流水，
+       全程不收一分钱。任何人登录后点一下套餐按钮就能无限拿积分，而积分背后是火山的真实调用成本。
+       现在买套餐统一走 PayService.create(传 packageId)，到账必须经过支付回调/主动查单 +
+       PaySettleService.settle 的条件更新，全项目只有那一个地方能给订单置为 paid。 */
 
     public Dtos.MemberLevelsResp memberLevels() {
         List<MemberLevel> rows = memberLevelMapper.selectList(new LambdaQueryWrapper<MemberLevel>()

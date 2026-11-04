@@ -43,6 +43,7 @@ import com.yingju.mapper.UserMapper;
 import com.yingju.security.LoginUser;
 import com.yingju.service.director.DirectorDict;
 import com.yingju.storage.StorageService;
+import com.yingju.util.MediaBin;
 import com.yingju.util.Secure;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -200,7 +201,7 @@ public class ShotGenService {
         this.promptTemplateService = promptTemplateService;   // [v174-需求9]
         this.replicaMedia = replicaMedia;   // [v236]
         this.skillLibraryService = skillLibraryService;   // [v271]
-        this.ffmpegBin = ffmpegBin;
+        this.ffmpegBin = MediaBin.resolve(ffmpegBin);
     }
 
     /**
@@ -1369,7 +1370,14 @@ public class ShotGenService {
            {@link ReplicaMediaService} 类注释 —— 带原声的参考视频会压制用户音色（官方素材权重
            视频 > 音频），这正是「换了音色出来还是原声」的根因。 */
         List<String> refVideoUrls = refVideoUrlsOf(shot);
-        boolean isReplica = isReplicaMode(req);
+        /* [v288] 分镜自己的快照提到这里读：下面判「本次是不是复刻」要用它兜底（见 isReplicaMode） */
+        JsonNode shotGp = parse(shot.getGenerationParams());
+        boolean isReplica = isReplicaMode(req, shotGp);
+        /* [v288] 🔴 落库快照里的 mode：复刻分镜必须**保持 video_replica**。
+           下方 videoMode 是按「本次带了几张图」判出来的（复刻恒为 reference2video），
+           直接写进去等于把分镜的复刻身份洗掉 —— 之后「重新制作」(:regenGp.path("mode")) 与
+           前端面板(ShotMakePanel 的 genMode 回填)都认 video_replica，洗掉就再也回不到复刻态。 */
+        String gpMode = isReplica ? "video_replica" : videoMode;
         /* [v236] 视频复刻的两个数值：目标时长（用户填的 seconds）与原视频时长（用于 ≥2s 校验）。
            原时长优先取前端 parameters.sourceDurationSec（前端已在播放器上量过），
            缺失时置 0 = 跳过下限校验（宁可放过也不误杀）。 */
@@ -1378,7 +1386,6 @@ public class ShotGenService {
         /* [v268] 保留音乐：档位与音轨来源都从**分镜自己的 generation_params** 读（commitDance 落的），
            不从本次请求读 —— 前端那一步不再二次决定，避免两处口径打架。
            audioSourceUrl = 原始参考视频（唯一有声的那份）；缺失时回落到本次参考视频。 */
-        JsonNode shotGp = parse(shot.getGenerationParams());
         boolean keepAudio = isReplica && shotGp != null && shotGp.path("keepAudio").asBoolean(false);
         String replicaModeName = shotGp == null ? "" : shotGp.path("replicaMode").asText("");
         String audioSourceUrl = shotGp == null ? "" : shotGp.path("audioSourceUrl").asText("");
@@ -1465,7 +1472,7 @@ public class ShotGenService {
                 .set(Shot::getVideoError, null)
                 .set(Shot::getStatus, "rendering")
                 .set(Shot::getGenerationParams, generationParamsJson(aspectKey, resKey, modelCode,
-                        videoMode, req.parameters(), prompt, voiceRefs.size(), refAudioUrl, replicaModeName))
+                        gpMode, req.parameters(), prompt, voiceRefs.size(), refAudioUrl, replicaModeName, shotGp))
                 .set(Shot::getUpdatedAt, new Date())
                 .eq(Shot::getId, shotId);
         if (!reqPrompt.isBlank()) {
@@ -1584,7 +1591,7 @@ public class ShotGenService {
             /* [v66-问题2] 演示模式同样留历史（占位视频也算一次生成完成，工作台可回溯） */
             insertVideoHistory(shotMapper.selectById(shotId),
                     parse(generationParamsJson(aspectKey, resKey, modelCode,
-                            videoMode, req.parameters(), prompt, voiceRefs.size(), refAudioUrl, replicaModeName)),
+                            gpMode, req.parameters(), prompt, voiceRefs.size(), refAudioUrl, replicaModeName, shotGp)),
                     modelCode, "done", videoUrl, null, now);
             return new Dtos.ShotVideoSubmitResp(true, true, "completed", "simulated-" + shotId, shotId,
                     cost, newBalance, warning, com.yingju.dto.Mappers.toShotDto(shotMapper.selectById(shotId)));
@@ -1599,7 +1606,7 @@ public class ShotGenService {
                 .set(Shot::getVideoError, null)
                 .set(Shot::getStatus, "rendering")
                 .set(Shot::getGenerationParams, generationParamsJson(aspectKey, resKey, modelCode,
-                        videoMode, req.parameters(), prompt, voiceRefs.size(), refAudioUrl, replicaModeName))
+                        gpMode, req.parameters(), prompt, voiceRefs.size(), refAudioUrl, replicaModeName, shotGp))
                 .set(Shot::getUpdatedAt, new Date())
                 .eq(Shot::getId, shotId);
         /* [v153] 首/尾帧同口径落库（原 `.set(firstFrameUrl, req.imageUrl())` 同样会把参考生第 1 张
@@ -2895,14 +2902,41 @@ public class ShotGenService {
                 if (!isArkVideoUrl(u)) {
                     log.error("[v269] 参考视频转 mp4 失败且源不是 mp4/mov，中止本次生成（绝不把 webm 下发）：{} err={}",
                             u, e.toString());
-                    throw new ApiException(502,
-                            "参考视频转 mp4 失败（已自动重试），本次未提交生成，请重新点一次生成");
+                    throw new ApiException(502, replicaTranscodeMessage(e));
                 }
                 log.warn("[v236-replica] 参考视频去原声失败，该段回落用原视频：{} err={}", u, e.toString());
                 out.add(u);
             }
         }
         return out;
+    }
+
+    /**
+     * [v287] 复刻转码失败时给用户的文案。
+     *
+     * <p><b>为什么必须改（2026-10-30 真实事故）</b>：原文案是「参考视频转 mp4 失败（已自动重试），
+     * 本次未提交生成，请重新点一次生成」。而那次云端真因是 <b>ffmpeg 路径不可执行</b>
+     * （配置没生效吃到 Windows 默认值），用户按提示点了 6 次，6 次全失败 ——
+     * 文案把人往一个必败的动作上引，比不给提示更糟。
+     *
+     * <p>按原因分两档：环境类（进程都起不来）重试毫无意义，要说清「不是你的问题、别重试」；
+     * 网络类（下载 403/超时）才是重试可能有用的。
+     */
+    private static String replicaTranscodeMessage(Exception e) {
+        String msg = e.getMessage() == null ? "" : e.getMessage();
+        String low = msg.toLowerCase(java.util.Locale.ROOT);
+        boolean envIssue = msg.contains("启动失败") || low.contains("no such file")
+                || low.contains("cannot run program") || low.contains("permission denied");
+        if (envIssue) {
+            return "服务器视频处理组件不可用（ffmpeg 未就绪），本次未提交生成。"
+                    + "这是环境问题，重试不会成功，请联系管理员。";
+        }
+        String brief = msg.trim();
+        if (brief.length() > 120) {
+            brief = brief.substring(0, 120) + "…";
+        }
+        return "参考视频转 mp4 失败：" + (brief.isEmpty() ? "未知原因" : brief)
+                + "（本次未提交生成，可重新点一次）";
     }
 
     /**
@@ -2933,13 +2967,47 @@ public class ShotGenService {
     /**
      * [v236] 是否「视频复刻」模式。
      *
-     * <p>判据取自前端 parameters.mode（前端 generateShotVideo 在复刻模式下写
+     * <p>判据优先取前端 parameters.mode（前端 generateShotVideo 在复刻模式下写
      * {@code {mode:'video_replica'}}）。历史上这个键**后端从未读过**，会被当作普通参数
      * 一起透传给上游；现在既要用它分流，就必须同时阻止它下发 —— 见
-     * {@link #stripInternalParams}。
+     * {@link #STRIP_PARAM_KEYS}。
+     *
+     * <p>[v288] 🔴 补一条兜底：请求里**没表态**时（老前端、「重新制作」、一键流水线等
+     * 都不传这个键），认分镜自己声明的身份（{@code generation_params.mode}，
+     * 或历史脏数据里落在 {@code generation_params.parameters.mode} 的那份）。
+     * 不兜底的后果正是用户报的那句「制作完了再点一次提交，上传的是原视频参考，所以报真人的错」：
+     * 面板/接口没把 mode 带上来 → 判成非复刻 → {@link #submitRefVideoUrls} 回落原始视频 → 上游合规拒绝。
+     *
+     * <p>请求**明确表态**时以请求为准（包括明确说「不是复刻」），这样用户主动切模式不会被兜底拽回去。
+     *
+     * @param gp 分镜当前的 generation_params，可为 null
      */
-    private static boolean isReplicaMode(Dtos.ShotVideoGenReq req) {
-        return "video_replica".equals(nz(String.valueOf(numStr(req.parameters(), "mode"))));
+    private static boolean isReplicaMode(Dtos.ShotVideoGenReq req, JsonNode gp) {
+        String fromReq = nz(numStr(req.parameters(), "mode")).trim();
+        if (!fromReq.isEmpty()) {
+            return "video_replica".equals(fromReq);
+        }
+        return isReplicaGp(gp);
+    }
+
+    /**
+     * [v288] 分镜快照自己声明的身份（不看本次请求）。
+     *
+     * <p>认两处：顶层 {@code mode}（v288 之后的正确写法），以及历史脏数据里被
+     * {@code generationParamsJson} 顺手抄进 {@code parameters.mode} 的那份
+     * （v288 之前顶层 mode 会被改写成 {@code reference2video}，只有子对象里还留着真身）。
+     *
+     * <p>抽成静态纯函数是为了**可零成本验证**：它只做一次取值决策，不该只能靠真跑一单（要花积分）来确认。
+     */
+    static boolean isReplicaGp(JsonNode gp) {
+        if (gp == null) {
+            return false;
+        }
+        if ("video_replica".equals(nz(gp.path("mode").asText("")).trim())) {
+            return true;
+        }
+        JsonNode p = gp.path("parameters");
+        return p.isObject() && "video_replica".equals(nz(p.path("mode").asText("")).trim());
     }
 
     /** [v236] 从 parameters 里取字符串值；不存在返回空串。 */
@@ -2978,6 +3046,17 @@ public class ShotGenService {
      */
     private static final java.util.Set<String> STRIP_PARAM_KEYS =
             java.util.Set.of("mode", "sourceDurationSec");
+
+    /**
+     * [v288] 复刻流程落在 {@code generation_params} 里、但**每次提交都不会重算**的三个键。
+     *
+     * <p>它们由「跳舞复刻落库」（{@code NarrationService.commitDance}）一次写入，
+     * 之后每次生成只能读不能造 —— 所以 {@link #generationParamsJson} 覆盖快照时必须原样搬运，
+     * 否则第二次提交就丢：丢 {@code depthVideoUrl} = 下发原片真人视频被上游合规拒绝，
+     * 丢 {@code keepAudio}/{@code audioSourceUrl} = 保留音乐静默失效。
+     */
+    private static final java.util.List<String> REPLICA_CARRY_KEYS =
+            java.util.List.of("depthVideoUrl", "audioSourceUrl", "keepAudio");
 
     /** [v219] VoiceRef → 网关消费的 `__voiceUrls`（只要 URL，保序） */
     private static List<String> voiceUrlsOf(List<VoiceRef> refs) {
@@ -3325,8 +3404,10 @@ public class ShotGenService {
                    也违背「去原声」（带原声会压制音色，见 ReplicaMediaService 类注释）。
                    现在与主路径共用同一个取值函数 + 同一套去原声/转码。 */
                 JsonNode regenGp = parse(shot.getGenerationParams());
-                boolean regenReplica = regenGp != null
-                        && "video_replica".equals(regenGp.path("mode").asText(""));
+                /* [v288] 与主路径共用同一判定：顶层 mode 认，历史脏数据的 parameters.mode 也认。
+                   原来只认顶层 —— 而顶层恰好会被主路径改写成 reference2video，于是「重新制作」
+                   会把原始视频（真人、带原声）直接下发，既丢深度图约束又可能被上游合规拒绝。 */
+                boolean regenReplica = isReplicaGp(regenGp);
                 List<String> regenVideos = submitRefVideoUrls(regenReplica, refVideoUrlsOf(shot), regenGp);
                 if (!regenVideos.isEmpty()
                         && regenIsR2v
@@ -4673,13 +4754,62 @@ public class ShotGenService {
         return out;
     }
 
+    /**
+     * 生成参数快照（写回 shots.generation_params）。
+     *
+     * <p>[v288] 🔴 这个方法是**整体覆盖**语义：每提交一次视频生成，库里旧快照就被这一份全新 JSON 取代，
+     * 本次没有显式写入的键全部消失。复刻流程的三个键（{@code depthVideoUrl} 深度动捕产物 /
+     * {@code audioSourceUrl} 原声来源 / {@code keepAudio} 保留音乐开关）**是由落库那一步（commitDance）
+     * 写进来的、本次提交根本不会重算**，于是「做完一次再点一次提交」就把它们抹掉：
+     * <ul>
+     *   <li>{@code depthVideoUrl} 没了 → {@link #submitRefVideoUrls} 回落成用户上传的**原始视频**
+     *       → 上游看到真人原片，直接 {@code InputVideoSensitiveContentDetected}（用户报的「报真人的错」）；</li>
+     *   <li>{@code keepAudio} 没了 → 保留音乐静默失效；{@code audioSourceUrl} 没了 → 连回退抽音轨的源都没了。</li>
+     * </ul>
+     * 所以复刻场景必须先把这三个键从旧快照**搬过来**，再覆盖本次字段。
+     *
+     * <p>[v288] 另一处：{@code mode} 原来恒写 {@code videoMode}（= 按图判出来的 reference2video），
+     * 复刻分镜的 {@code mode} 因此被改写成 {@code reference2video} —— 而「重新制作」与前端面板
+     * 都是靠 {@code generation_params.mode == "video_replica"} 认身份的，一改就再也认不出来。
+     * 现在复刻场景传 {@code video_replica} 进来（见调用点），保持身份不变。
+     *
+     * @param prev 分镜**当前**的 generation_params（提交前读出来的那份）；可为 null
+     */
     private String generationParamsJson(String aspectKey, String resKey, String modelCode, String mode, Object params, String prompt,
-                                        int voiceCount, String refAudioUrl, String replicaMode) {
+                                        int voiceCount, String refAudioUrl, String replicaMode, JsonNode prev) {
+        return buildGenerationParamsJson(om, aspectKey, resKey, modelCode, mode, params, prompt,
+                voiceCount, refAudioUrl, replicaMode, prev);
+    }
+
+    /**
+     * [v288] {@link #generationParamsJson} 的**静态纯实现**（只为可验证而抽，逻辑完全一致）。
+     *
+     * <p>为什么值得抽：这段逻辑决定「第二次提交时库里还剩不剩 depthVideoUrl」，
+     * 而线上验证它得真跑一次付费生成（视频 300 积分/次）。抽成静态函数后可以用探针
+     * 直接喂两份 JSON 比对输出，**零成本**且能断言到具体键值。
+     */
+    static String buildGenerationParamsJson(ObjectMapper om, String aspectKey, String resKey, String modelCode,
+                                            String mode, Object params, String prompt, int voiceCount,
+                                            String refAudioUrl, String replicaMode, JsonNode prev) {
         ObjectNode n = om.createObjectNode();
         n.put("aspectRatio", aspectKey);
         n.put("resolution", resKey);
         n.put("model", modelCode);
         n.put("mode", mode);
+        /* [v288] 复刻三件套：**无条件搬运**（不是「只在本次仍是复刻时搬」）。
+           为什么不加 mode 判据：丢失是**不可逆**的 —— 深度动捕产物要用户重新上传原视频、
+           在浏览器里现算一遍才有，一次误切模式就永久没了；而保留是无害的 ——
+           这三个键的唯一消费者 {@link #submitRefVideoUrls} 第一行就是
+           `if (!isReplica || gp == null) return refVideoUrls;`，非复刻路径**读都不会读**。
+           （实测口径：用户切到参考生再切回复刻，深度图仍在。） */
+        if (prev != null && prev.isObject()) {
+            for (String carry : REPLICA_CARRY_KEYS) {
+                JsonNode v = prev.get(carry);
+                if (v != null && !v.isNull()) {
+                    n.set(carry, v);
+                }
+            }
+        }
         /* [v268] 本次分离出来的音轨（成片生成完成后据此回合成）。空 = 源视频没音轨 / 开关没开。 */
         if (refAudioUrl != null && !refAudioUrl.isBlank()) {
             n.put("refAudioUrl", refAudioUrl);

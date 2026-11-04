@@ -32,6 +32,7 @@ import com.yingju.service.ProjectService;
 import com.yingju.service.ScriptImportService;
 import com.yingju.service.director.DirectorDict;
 import com.yingju.storage.StorageService;
+import com.yingju.util.MediaBin;
 import com.yingju.util.Secure;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -173,8 +174,8 @@ public class VideoReverseService {
         this.userMapper = userMapper;
         this.catalogMapper = catalogMapper;   // [v174-需求6]
         this.promptTemplateService = promptTemplateService;   // [v174-需求9]
-        this.ffmpegBin = ffmpegBin;
-        this.ffprobeBin = ffprobeBin;
+        this.ffmpegBin = MediaBin.resolve(ffmpegBin);
+        this.ffprobeBin = MediaBin.resolve(ffprobeBin);
     }
 
     /* ---------------- 任务状态 ---------------- */

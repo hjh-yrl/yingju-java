@@ -2,6 +2,7 @@ package com.yingju.service;
 
 import com.yingju.common.ApiException;
 import com.yingju.common.MediaFetch;
+import com.yingju.util.MediaBin;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -33,6 +34,17 @@ public class VideoEditService {
     private String ffmpegBin;
     @Value("${yingju.render.ffprobe-bin:./ffmpeg/bin/ffprobe.exe}")
     private String ffprobeBin;
+
+    /**
+     * [v287] 启动时校正可执行文件路径（配置指向的文件存在则原样保留，见 {@link MediaBin}）。
+     * <p>本类是**字段注入**，改不到构造器里，所以在 {@code @PostConstruct} 收口一次：
+     * 后面 {@link #probeDurationSec}、缩略图、裁剪三处都直接拿字段拼命令，一处校正全覆盖。
+     */
+    @jakarta.annotation.PostConstruct
+    void normalizeMediaBin() {
+        ffmpegBin = MediaBin.resolve(ffmpegBin);
+        ffprobeBin = MediaBin.resolve(ffprobeBin);
+    }
 
     private static final int PROBE_TIMEOUT_SEC = 25;
     private static final int SPRITE_TIMEOUT_SEC = 120;
@@ -71,8 +83,14 @@ public class VideoEditService {
         }
     }
 
-    /** 探**已下载到本地**的视频时长；失败按 0 返回，由调用方决定是否报错 */
-    private double probeDurationSec(File src) {
+    /**
+     * 探**已下载到本地**的视频时长；失败按 0 返回，由调用方决定是否报错。
+     *
+     * <p>[v286] 由 private 放开为 public：{@code NarrationController} 的 5 分钟硬规则要在
+     * 「解析结果没给 durationMs」时用它对下载物兜底复核 —— 规则不能因为拿不到时长就失效。
+     * 复用同一份 ffprobe 调用，不要再写第二份（本项目栽过「同一个判断写两份」的坑）。
+     */
+    public double probeDurationSec(File src) {
         String out = runCapture(List.of(ffprobeBin, "-v", "error", "-show_entries", "format=duration",
                 "-of", "default=nw=1:nk=1", src.getAbsolutePath()), PROBE_TIMEOUT_SEC, "探测视频时长失败");
         for (String line : out.split("\\R")) {

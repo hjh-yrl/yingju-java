@@ -26,6 +26,29 @@ public final class Dtos {
     public record RegisterByPhoneReq(String phone, String code, String password) {
     }
 
+    /** [v292] 发邮箱验证码：scene=register / reset / bind */
+    public record SendCodeReq(String email, String scene) {
+    }
+
+    /**
+     * [v292] 邮箱注册：手机号 + 邮箱 + 邮箱验证码 + 密码。
+     * 手机号与邮箱都是账号的强标识（各自唯一），验证码只发邮箱。
+     */
+    public record RegisterByEmailReq(String phone, String email, String code, String password) {
+    }
+
+    /** [v292] 邮箱找回密码：邮箱 + 邮箱验证码 + 新密码 */
+    public record ResetPwdByEmailReq(String email, String code, String newPassword) {
+    }
+
+    /** [v292] 个人中心改绑邮箱（按用户要求直接保存，不走验证码） */
+    public record UpdateEmailReq(String email) {
+    }
+
+    /** [v292] 登录账号：手机号或邮箱都行，后端按格式自动判别 */
+    public record LoginByAccountReq(String account, String password) {
+    }
+
     public record ResetPwdReq(String phone, String code, String newPassword) {
     }
 
@@ -43,7 +66,9 @@ public final class Dtos {
     /** userToDto：tenantName 无租户时为「个人空间」 */
     public record UserDto(
             String id, String username, String tenantId, String tenantName,
-            String role, Integer credits, String memberLevel, String nickname, String createdAt) {
+            String role, Integer credits, String memberLevel, String nickname, String createdAt,
+            /* [v292] 个人信息页要展示手机号与邮箱；末尾追加以保持既有位置参数不变 */
+            String phone, String email, Boolean emailVerified) {
     }
 
     public record AuthResp(String token, UserDto user) {
@@ -55,6 +80,42 @@ public final class Dtos {
 
     /** 短信发送响应：开发环境直接回传 devCode（线上同语义） */
     public record SendSmsResp(boolean ok, String phone, String devCode, int expiresIn) {
+    }
+
+    /**
+     * [v292] 通用验证码下发响应（邮箱链路用）。
+     *
+     * <p>devCode 只在「未接真实邮局（provider=log）」时回传，便于本地自测；
+     * 真发信时恒为 null —— 绝不能让验证码从接口漏出去。
+     */
+    public record SendCodeResp(boolean ok, String target, String devCode, int expiresIn) {
+    }
+
+    /* ---------------- [v292] 后台「系统设置 → 邮件服务」 ---------------- */
+
+    /**
+     * 邮件配置对外形态。
+     *
+     * <p>password 永不回传明文：已设置时返回 {@code ******}，未设置时返回空串。
+     * 前端「留空 = 不修改」的语义就建立在这个约定上。
+     */
+    public record MailConfigDto(String provider, String host, Integer port, String username,
+                                String password, String fromName, Boolean sslEnabled, Boolean enabled,
+                                Boolean realChannel, String updatedAt) {
+    }
+
+    public record MailConfigGetResp(MailConfigDto config) {
+    }
+
+    public record MailConfigSaveReq(String provider, String host, Integer port, String username,
+                                    String password, String fromName, Boolean sslEnabled, Boolean enabled) {
+    }
+
+    public record MailConfigSaveResp(Boolean ok, String message, Boolean realChannel) {
+    }
+
+    /** 发送测试邮件：to 为空时用发件邮箱自己发给自己 */
+    public record MailTestReq(String to) {
     }
 
     /** {url: ...} 上传响应 */
@@ -1741,5 +1802,74 @@ public final class Dtos {
     /** 公开分享页数据（**不带任何用户/项目内部 id 之外的隐私字段**） */
     public record SharedPageDto(String code, String title, String projectName, String ownerName,
                                 String createdAt, String expiresAt, List<SharedOutputDto> outputs) {
+    }
+
+    /* ================= [v293] 真实支付（易支付 epay V2） ================= */
+
+    /**
+     * POST /pay/create
+     *
+     * <p>两种下单方式二选一：{@code packageId} 买套餐，或 {@code money} 自定义金额
+     * （按后台配置的汇率折算积分）。两者都不传直接报错，不做默认值猜测。
+     *
+     * @param type   支付方式 alipay / wxpay，留空用后台默认
+     * @param device pc / mobile，影响平台返回 qrcode 还是 jump
+     */
+    public record PayCreateReq(String packageId, BigDecimal money, String type, String device) {
+    }
+
+    /**
+     * 下单结果。
+     *
+     * <p>{@code payType} 决定前端怎么展示：{@code qrcode} 用 payInfo 渲染二维码，
+     * {@code jump} 直接 window.location，{@code html} 不推荐使用。
+     */
+    public record PayCreateResp(String outTradeNo, String payType, String payInfo,
+                                BigDecimal amount, Integer credits, String expireAt) {
+    }
+
+    /** GET /pay/status：前端轮询用。status 为 paid 时 credits 才有意义 */
+    public record PayStatusResp(String status, Integer credits, Integer balance) {
+    }
+
+    /**
+     * [v299] GET /pay/config：充值页要用的公开配置。
+     *
+     * <p>为什么要有这个接口：前端原先把「最低 1 元」写死在代码里（`min={1}` + `if (n >= 1)`），
+     * 后台把 min_amount 改成 0.1 也毫无作用，用户输 0.1 点支付只会静默没反应。
+     * 最低金额、汇率、是否可收款都以后端为准，前端只负责展示。
+     */
+    public record PayPublicConfigResp(boolean enabled, BigDecimal minAmount,
+                                      BigDecimal creditRate, BigDecimal maxAmount) {
+    }
+
+    /**
+     * 后台支付配置（密钥类字段回传一律掩码）。
+     *
+     * <p>[v296] {@code provider} 三种取值：off / epay（V2，RSA 私钥）/ epay_v1（V1，MD5 商户密钥）。
+     * V1 看 {@code merchantKey}，V2 看 {@code privateKey}，两套凭据互不相干。
+     */
+    public record PayConfigDto(String provider, Boolean enabled, String gateway, String pid,
+                               String merchantKey, String privateKey, String platformPublicKey,
+                               String notifyBase, String frontBase, BigDecimal creditRate,
+                               BigDecimal minAmount, Boolean ready, String notifyUrl,
+                               String returnUrl, String updatedAt) {
+    }
+
+    public record PayConfigGetResp(PayConfigDto config) {
+    }
+
+    /** 保存入参：privateKey / merchantKey 留空或 ****** = 不修改（与邮件授权码同一套约定） */
+    public record PayConfigSaveReq(String provider, Boolean enabled, String gateway, String pid,
+                                   String merchantKey, String privateKey, String platformPublicKey,
+                                   String notifyBase, String frontBase, BigDecimal creditRate,
+                                   BigDecimal minAmount) {
+    }
+
+    public record PayConfigSaveResp(Boolean ok, String msg, Boolean ready) {
+    }
+
+    /** 测试连接结果：raw 是平台原始返回，排障时直接看它 */
+    public record PayTestResp(Boolean ok, String msg, String raw) {
     }
 }

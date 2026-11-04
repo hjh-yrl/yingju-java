@@ -30,6 +30,13 @@ public class WebConfig implements WebMvcConfigurer {
                 .excludePathPatterns(
                         "/auth/send-sms-code", "/auth/register-by-phone", "/auth/reset-password-by-phone",
                         "/auth/login-by-phone", "/auth/register", "/auth/login",
+                        /* [v292] 邮箱注册链路：发码 / 邮箱注册 / 统一登录 必须匿名可达。
+                           /auth/update-email 故意**不**放行 —— 改绑邮箱必须带登录态。 */
+                        "/auth/send-email-code", "/auth/register-by-email", "/auth/login-by-account",
+                        "/auth/reset-password-by-email",
+                        /* [v293] 支付平台异步回调必须匿名可达，且必须返回纯文本 success。
+                           注意这里只放行 /pay/notify —— /pay/create 与 /pay/status 仍需登录态。 */
+                        "/pay/notify",
                         "/packages", "/member-levels",
                         /* [v274] 成片分享页：凭随机码公开访问（链接本身就是凭证，见 ShareService 注释） */
                         "/s/**",

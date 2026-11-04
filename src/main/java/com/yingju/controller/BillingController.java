@@ -25,9 +25,20 @@ public class BillingController {
         return billingService.listPoints(user().id());
     }
 
+    /**
+     * [v293] ⚠️ 仅管理员可调。原来这里是「传多少 credits 就白加多少」——
+     * 任何登录用户（含刚注册的小号）POST 一个 {"credits":999999} 就能拿到无限积分，
+     * 而积分背后是火山的真实调用成本。普通用户充值必须走 {@code POST /pay/create} 真实付款。
+     *
+     * <p>保留此接口是给管理员自测/补账用；对外不再暴露。
+     */
     @PostMapping("/points/recharge")
     public Dtos.RechargeResp recharge(@RequestBody Dtos.RechargeReq req) {
-        return billingService.recharge(user().id(), req.credits());
+        LoginUser u = user();
+        if (!u.isAdmin()) {
+            throw ApiException.forbidden("充值请通过支付页面完成");
+        }
+        return billingService.recharge(u.id(), req.credits());
     }
 
     @PostMapping("/points/consume")

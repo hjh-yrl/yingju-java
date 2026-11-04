@@ -92,6 +92,16 @@ yingju:
       bucket: yingju
       # MinIO 对象的公网访问前缀（模型 API 要能下载；连云服务器时改 http://<公网IP或域名>:9000 或 Nginx 反代地址）
       public-base: http://localhost:9000/yingju
+    # [v291] 代拉：把「去抖音下载 + 写入对象存储」整体交给广州那台执行。
+    #   北京 ECS 出网只有 ~1Mbps，一条 90MB 视频「下载 8.4 秒 + 上传 451 秒」，瓶颈全在后一跳；
+    #   交给广州本地处理（下载 + 写本机 MinIO）实测 5.3 秒，快 84 倍。
+    #   默认关闭 → 本地开发行为与 v290 完全一致；生产由 docker-compose 注入环境变量开启。
+    #   失败会自动回退本机下载+上传（见 NarrationController.resolveByPull），不会因加速服务挂掉而丢功能。
+    pull:
+      enabled: false
+      url: https://8.134.196.145/pull/
+      token: ""
+      timeout-seconds: 300
   # [v281] 短信通道：log=只写日志（本地联调零成本，验证码进后端日志）/ aliyun=真实发送
   # 阿里云开通顺序：① 账号实名 ② 短信签名报备（用营业执照全称或已备案品牌）③ 验证码模板报备
   # AK/SK 与签名/模板一律走环境变量，绝不入库；provider=aliyun 时四项缺一，后端启动即失败
@@ -128,6 +138,12 @@ yingju:
     # [v246] dump-dom 进程等待上限，与 vtb 解耦。原为 vtb+30000=50s < 云端实际 53~62s → 每次必然超时。
     wait-timeout-ms: 150000
     work-dir: ""                  # 临时目录；留空用系统临时目录下的 yingju-reverse
+    # [v281] 抖音免 Cookie 详情接口（api.amemv.com/aweme/v1/aweme/detail/）：纯 HTTP，不需要浏览器。
+    #        实测同一条链接端到端 0.82s（短链302 0.39s + 详情 0.43s），原 chrome 路径云端 2 核 53s+。
+    #        接口失败（超时/业务码非0/结构变化）会自动降级 chrome；detail-api-enabled=false 可完全关闭做紧急回退。
+    detail-api-enabled: true
+    detail-timeout-ms: 15000      # 详情接口单次超时；接口正常时 0.3s，超时给太长会让降级迟迟不触发
+    prefer-original: false        # 是否额外解析原画直链（多打一次 302；最高档 bit_rate 已是 1080p）
     vision-model: qwen3.8-max     # 视觉理解模型（唯一实测可用通道：8api 的 qwen3.8-max 系列）
     vision-provider-id: ""        # 指定供应商 id；留空自动选（优先 type=llm 且 url 含 8api 的）
 
