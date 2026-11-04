@@ -1872,4 +1872,39 @@ public final class Dtos {
     /** 测试连接结果：raw 是平台原始返回，排障时直接看它 */
     public record PayTestResp(Boolean ok, String msg, String raw) {
     }
+
+    /* ================= [v292] 本地虚拟人像库 ================= */
+
+    /** 人像库单项。tags 是 JSON 数组字符串，前端自行 parse */
+    public record PortraitDto(String id, String name, String source, String volcAssetId,
+                              String imageUrl, Integer width, Integer height, String tags,
+                              Boolean enabled, Integer sortNo, Boolean isPublic, String createdAt) {
+    }
+
+    public record PortraitListResp(java.util.List<PortraitDto> items) {
+    }
+
+    /**
+     * 从火山预置人像库导入。
+     *
+     * @param assetIds 用户从体验中心复制的一串 asset ID，换行/逗号/空格分隔均可
+     * @param tags     给这批人像打的默认标签（可选，逗号分隔）
+     */
+    public record PortraitImportReq(String assetIds, String tags) {
+    }
+
+    /** 导入结果：逐条报告，便于用户看清哪几个 ID 失效了 */
+    public record PortraitImportItem(String assetId, Boolean ok, String name, String imageUrl, String error) {
+    }
+
+    public record PortraitImportResp(Integer total, Integer success, Integer failed,
+                                     java.util.List<PortraitImportItem> items) {
+    }
+
+    /** 改名 / 改标签 */
+    public record PortraitUpdateReq(String name, String tags) {
+    }
+
+    public record PortraitEnabledReq(Boolean enabled) {
+    }
 }
