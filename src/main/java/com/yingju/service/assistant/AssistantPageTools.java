@@ -1297,8 +1297,14 @@ public class AssistantPageTools {
             return new AssistantToolService.Outcome(false, err("缺少资产名称 name"), null, null);
         }
         String kind = AssistantToolRegistry.normalizeAssetKind(args.path("kind").asText(""));
+        /* 🔴 [v307 自检] 缺 kind 必须报错，**绝不能**默认成「道具」。
+           实测踩坑：schema 里 kind 是 required，但这里以前 `kind == null → "道具"`，
+           于是模型少传一个键就静默建出一个「道具」—— 用户要的是「给角色苏薇建人物资产」，
+           结果库里多一条叫「苏薇」的道具，体检照样报「角色不存在」，白建一顿还污染资产库。
+           schema 说必填就必须真的必填，否则「必填」只是给模型看的装饰。 */
         if (kind == null) {
-            kind = "道具";
+            return new AssistantToolService.Outcome(false,
+                    err("缺少资产分类 kind（只能取 人物 / 场地 / 道具）"), null, null);
         }
         if (kind.isEmpty()) {
             return new AssistantToolService.Outcome(false,

@@ -39,6 +39,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -865,6 +866,30 @@ public class AssistantExtraTools {
                 ignored.add(k);   // 🔴 第二道白名单
                 continue;
             }
+            /* [v307] characters 是 JSON 数组列（场景：《幕角色表》），与其它纯文本字段的比对方式不同：
+               模型传 ["苏薇"]，库里存 "[\"苏薇\"]" —— 直接比字符串永远不相等，会每次都判成「有改动」。
+               这里统一按「去重排序后的名字列表」比对，顺序不同不算改动。 */
+            if ("characters".equals(k)) {
+                List<String> beforeList = jsonStringArray(sc.getCharacters());
+                List<String> afterList = new ArrayList<>();
+                JsonNode v = e.getValue();
+                if (v != null && v.isArray()) {
+                    for (JsonNode n : v) {
+                        String s = n.asText("").trim();
+                        if (!s.isEmpty() && !afterList.contains(s)) {
+                            afterList.add(s);
+                        }
+                    }
+                }
+                if (new HashSet<>(beforeList).equals(new HashSet<>(afterList))) {
+                    continue;
+                }
+                applied.put(k, afterList);
+                changes.add(AssistantPageTools.change(k, SCENE_LABEL.getOrDefault(k, k),
+                        pageTools.brief(String.join("、", beforeList), 80),
+                        pageTools.brief(String.join("、", afterList), 80)));
+                continue;
+            }
             String before = sceneField(sc, k);
             String after = e.getValue().isNull() ? "" : e.getValue().asText("");
             if (before.equals(after)) {
@@ -875,9 +900,16 @@ public class AssistantExtraTools {
                     pageTools.brief(before, 80), pageTools.brief(after, 80)));
         }
         if (changes.isEmpty()) {
-            return new AssistantToolService.Outcome(false, pageTools.err(
-                    "没有可改的内容" + (ignored.isEmpty() ? "" : "（被拒绝的字段：" + String.join("、", ignored) + "）")),
-                    null, null);
+            /* [v307] 区分「改不了」与「本来就一样」（update_scene / update_shot_lens 同此口径）：
+               - 有被拒字段 → 真错，必须报错让模型改正；
+               - 只是新旧值相同 → 不是错，返回 ok 并明确说「不需要改动」，
+                 与 update_shot 一致。否则模型会以为调用失败，反复重试或改口说做不了。 */
+            if (!ignored.isEmpty()) {
+                return new AssistantToolService.Outcome(false, pageTools.err(
+                        "没有可改的内容（被拒绝的字段：" + String.join("、", ignored) + "）"), null, null);
+            }
+            return new AssistantToolService.Outcome(true,
+                    "{\"ok\":true,\"note\":\"新旧值相同，不需要改动\"}", null, null);
         }
         applied.put("sceneId", sceneId);
         applied.put("projectId", pid);
@@ -975,9 +1007,16 @@ public class AssistantExtraTools {
                     pageTools.brief(before, 80), pageTools.brief(after, 80)));
         }
         if (changes.isEmpty()) {
-            return new AssistantToolService.Outcome(false, pageTools.err(
-                    "没有可改的内容" + (ignored.isEmpty() ? "" : "（被拒绝的字段：" + String.join("、", ignored) + "）")),
-                    null, null);
+            /* [v307] 区分「改不了」与「本来就一样」（update_scene / update_shot_lens 同此口径）：
+               - 有被拒字段 → 真错，必须报错让模型改正；
+               - 只是新旧值相同 → 不是错，返回 ok 并明确说「不需要改动」，
+                 与 update_shot 一致。否则模型会以为调用失败，反复重试或改口说做不了。 */
+            if (!ignored.isEmpty()) {
+                return new AssistantToolService.Outcome(false, pageTools.err(
+                        "没有可改的内容（被拒绝的字段：" + String.join("、", ignored) + "）"), null, null);
+            }
+            return new AssistantToolService.Outcome(true,
+                    "{\"ok\":true,\"note\":\"新旧值相同，不需要改动\"}", null, null);
         }
         applied.put("lensId", lensId);
         applied.put("projectId", shot == null ? null : shot.getProjectId());
@@ -1170,6 +1209,24 @@ public class AssistantExtraTools {
         String types = blankToNull(text(args, "assetTypes"));
         String modelCode = blankToNull(text(args, "modelCode"));
 
+        /* [v306] 按 ID 补图：体检清单里 A6a/A6b「缺主图」的标准修法。
+           🔴 为什么必须单开这条分支：原逻辑走 autoCandidates 抽「剧本里还没有的新资产」，
+           而 A6 说的是「已经有这个资产，只是没有图」—— 场景完全不同。
+           实测「彩运照人心」有 274 个资产缺主图（226 道具 + 48 场地），
+           这些资产早就存在，autoCandidates 一个都不会返回，于是旧实现报「没有可生成的新资产」，
+           用户点了「修吧」永远修不掉。 */
+        List<String> assetIds = new ArrayList<>();
+        for (JsonNode n : args.path("assetIds")) {
+            String s = n.asText("").trim();
+            if (!s.isEmpty()) {
+                assetIds.add(s);
+            }
+        }
+
+        if (!assetIds.isEmpty()) {
+            return prepareAssetIdsBackfill(pid, project, assetIds, modelCode, user, convId, args);
+        }
+
         Dtos.AutoCandidatesResp cand = assetService.autoCandidates(user, pid, types);
         List<Dtos.BatchCandidate> todo = new ArrayList<>();
         List<Map<String, Object>> byKind = new ArrayList<>();
@@ -1222,6 +1279,100 @@ public class AssistantExtraTools {
         Map<String, Object> diff = diffOf(target, pid, pageTools.nvl(project.getName()), changes);
         return pend(AssistantToolRegistry.T_GENERATE_ASSETS_BATCH, convId, user, args, applied, diff,
                 "批量生成资产图", target, pageTools.nvl(project.getName()), changes, credits);
+    }
+
+    /**
+     * [v306] 按资产 ID 精确补图（体检清单 A6 的修法）。
+     *
+     * <p>🔴 三条硬约束：
+     * <ol>
+     *   <li><b>逐个校验归属</b>：assetId 是模型从体检清单里抄来的，但模型可能串项目。
+     *       每个都必须落在当前项目下，否则整批拒绝 —— 不能「跳过别人的、修自己的」，
+     *       那会让用户以为全修了。</li>
+     *   <li><b>已有图的跳过、不重复扣费</b>：清单可能来自几分钟前，期间用户可能已经在资产页补过图。
+     *       重复生成 = 白烧积分，而且会把已审核通过的图打回 draft。</li>
+     *   <li><b>上限 {@code BATCH_ASSET_LIMIT}</b>：确认卡条目太多用户无法核对，
+     *       批量确认就变成闭眼点确认。超了就如实拒绝并让他分批。</li>
+     * </ol>
+     */
+    private AssistantToolService.Outcome prepareAssetIdsBackfill(String pid, com.yingju.entity.Project project,
+                                                                 List<String> assetIds, String modelCode,
+                                                                 LoginUser user, String convId, JsonNode args) {
+        List<String> ids = new ArrayList<>(new java.util.LinkedHashSet<>(assetIds));
+        if (ids.size() > AssistantToolRegistry.BATCH_ASSET_LIMIT) {
+            return new AssistantToolService.Outcome(false, pageTools.err(
+                    "一次最多补 " + AssistantToolRegistry.BATCH_ASSET_LIMIT + " 个资产的图（收到 " + ids.size()
+                            + " 个）。请分批处理，或让用户去资产页勾选生成。"), null, null);
+        }
+
+        List<Map<String, Object>> todo = new ArrayList<>();
+        List<Map<String, Object>> skipHasImage = new ArrayList<>();
+        for (String id : ids) {
+            /* 🔴 归属校验两步都要（与本文件 prepareReverseLook 一致）：
+               requireAsset 只管「存在」，管不了「是不是你的」；必须再走 requireOwned。
+               只判存在就等于允许助手跨租户给别人的资产出图。 */
+            com.yingju.entity.Asset a = requireAsset(id);
+            projectService.requireOwned(a.getProjectId(), user);
+            /* 必须都属于这个项目：跨项目说明模型把清单串了 */
+            if (!pid.equals(a.getProjectId())) {
+                return new AssistantToolService.Outcome(false, pageTools.err(
+                        "资产 " + id + " 不属于项目「" + pageTools.nvl(project.getName())
+                                + "」。请只传本项目体检清单里的资产 ID。"), null, null);
+            }
+            if (a.getImageUrl() != null && !a.getImageUrl().isBlank()) {
+                skipHasImage.add(Map.of("id", a.getId(), "name", pageTools.nvl(a.getName())));
+                continue;
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", a.getId());
+            m.put("name", pageTools.nvl(a.getName()));
+            m.put("kind", pageTools.nvl(a.getKind()));
+            todo.add(m);
+        }
+
+        if (todo.isEmpty()) {
+            return new AssistantToolService.Outcome(false, pageTools.err(
+                    "这些资产都已经有主图了（共跳过 " + skipHasImage.size() + " 个），不需要重新生成，"
+                            + "重新生成会把已审核的图打回草稿并再扣一次积分。"), null, null);
+        }
+
+        int unit = assetGenService.imageCreditCost();
+        int credits = unit * todo.size();
+        Integer balance = pageTools.balanceOf(user.id());
+
+        Map<String, Integer> cnt = new LinkedHashMap<>();
+        for (Map<String, Object> m : todo) {
+            cnt.merge(String.valueOf(m.get("kind")), 1, Integer::sum);
+        }
+        List<Map<String, Object>> changes = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : cnt.entrySet()) {
+            changes.add(AssistantPageTools.change("count", e.getKey() + " 数量", "—", e.getValue() + " 个"));
+        }
+        changes.add(AssistantPageTools.change("total", "合计", "—",
+                todo.size() + " 张图 × " + unit + " 积分 = " + credits + " 积分"));
+        changes.add(AssistantPageTools.change("names", "前几个", "—",
+                pageTools.brief(String.join("、", todo.stream().map(m -> String.valueOf(m.get("name")))
+                        .limit(8).toList()), 120)));
+        if (!skipHasImage.isEmpty()) {
+            changes.add(AssistantPageTools.change("skip", "已有图跳过", "—",
+                    skipHasImage.size() + " 个（不会重复扣费）"));
+        }
+        if (balance != null && balance < credits) {
+            changes.add(AssistantPageTools.change("balance", "余额", String.valueOf(balance),
+                    "不足（需 " + credits + "）"));
+        }
+
+        Map<String, Object> applied = new LinkedHashMap<>();
+        applied.put("projectId", pid);
+        applied.put("projectName", project.getName());
+        applied.put("modelCode", modelCode);
+        applied.put("assetIds", todo.stream().map(m -> String.valueOf(m.get("id"))).toList());
+        applied.put("assetNames", todo.stream().map(m -> String.valueOf(m.get("name"))).toList());
+
+        String target = "项目 · " + pageTools.nvl(project.getName());
+        Map<String, Object> diff = diffOf(target, pid, pageTools.nvl(project.getName()), changes);
+        return pend(AssistantToolRegistry.T_GENERATE_ASSETS_BATCH, convId, user, args, applied, diff,
+                "补生成资产主图", target, pageTools.nvl(project.getName()), changes, credits);
     }
 
     private AssistantToolService.Outcome prepareReverseLook(JsonNode args, LoginUser user, String convId) {
@@ -1423,8 +1574,12 @@ public class AssistantExtraTools {
                 applied.has("dayNight") ? applied.get("dayNight").asText("") : null,
                 applied.has("indoorOutdoor") ? applied.get("indoorOutdoor").asText("") : null,
                 applied.has("summary") ? applied.get("summary").asText("") : null,
-                null,   // 🔴 characters 是 JSON 结构列，AI 不改
-                null,   // 🔴 props 同上
+                /* [v307] characters 改为透传：S2（说话人不在本幕角色表）只能靠改这里修。
+                   原先硬编码 null 是刻意的「AI 不改结构列」，但体检清单却指向 update_scene，
+                   结果模型只能回「我做不到」—— 功能存在却用不了比没有更糟。
+                   🔴 只在 applied 里真有值时才传，否则 null 会让 updateScene 跳写、保留原值。 */
+                applied.has("characters") ? om.valueToTree(applied.get("characters")) : null,
+                null,   // props 仍是结构列，未开放（需按「道具名+数量」的完整结构改，风险高）
                 applied.has("content") ? applied.get("content").asText("") : null,
                 applied.has("endState") ? applied.get("endState").asText("") : null,
                 applied.has("shootNotes") ? applied.get("shootNotes").asText("") : null);
@@ -1543,6 +1698,44 @@ public class AssistantExtraTools {
         String pid = applied.path("projectId").asText("");
         String types = nullableText(applied, "assetTypes");
         String modelCode = nullableText(applied, "modelCode");
+
+        /* [v306] 按 ID 补图分支：给**已有**资产重绘，不新建资产。
+           🔴 走 assetService.regenerate（它内部自己扣费+留图历史+把 review_status 打回 draft），
+           绝不能走 schedule —— schedule 会按候选**新建**资产，等于把 274 个缺图资产
+           又建出 274 个同名新资产，越修越乱。 */
+        List<String> assetIds = new ArrayList<>();
+        for (JsonNode n : applied.path("assetIds")) {
+            String s = n.asText("").trim();
+            if (!s.isEmpty()) {
+                assetIds.add(s);
+            }
+        }
+        if (!assetIds.isEmpty()) {
+            List<Map<String, Object>> done = new ArrayList<>();
+            List<String> failed = new ArrayList<>();
+            for (String id : assetIds) {
+                try {
+                    assetService.regenerate(user, id, modelCode, null, null, null, null);
+                    done.add(Map.of("assetId", id, "ok", true));
+                } catch (Exception ex) {
+                    /* 单张失败不能拖垮整批：其余继续，最后如实报失败数与原因 */
+                    failed.add(id + "：" + ex.getMessage());
+                }
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", failed.isEmpty());
+            out.put("total", assetIds.size());
+            out.put("succeeded", done.size());
+            out.put("failedCount", failed.size());
+            if (!failed.isEmpty()) {
+                out.put("failed", failed.subList(0, Math.min(5, failed.size())));
+            }
+            out.put("hint", failed.isEmpty()
+                    ? "已提交 " + done.size() + " 张图的生成，去「资产」页能看进度；新图会回到草稿待审核。"
+                    : "成功 " + done.size() + " 个、失败 " + failed.size() + " 个。失败原因见 failed。");
+            return pageTools.done(row, out);
+        }
+
         List<Dtos.BatchCandidate> candidates = new ArrayList<>();
         for (JsonNode n : applied.path("candidates")) {
             candidates.add(new Dtos.BatchCandidate(
@@ -1593,11 +1786,16 @@ public class AssistantExtraTools {
 
     /** 幕的可写字段（schema 里也只暴露这些，这里是第二道白名单） */
     private static final Set<String> SCENE_EDITABLE = new LinkedHashSet<>(List.of(
-            "title", "place", "dayNight", "indoorOutdoor", "summary", "content", "endState", "shootNotes"));
+            "title", "place", "dayNight", "indoorOutdoor", "summary", "content", "endState", "shootNotes",
+            /* [v307] characters：幕角色表。S2（说话人不在本幕角色表）的修法就是往这里加名字 ——
+               原先不给这个字段，体检清单却写「用 update_scene 修」，模型只能回「我做不到」。
+               🔴 只放 characters（字符串数组）；props 仍是结构列、dialogues 涉及台词时序，暂不开放。 */
+            "characters"));
 
     private static final Map<String, String> SCENE_LABEL = Map.of(
             "title", "幕标题", "place", "地点", "dayNight", "日夜", "indoorOutdoor", "内外景",
-            "summary", "概要", "content", "正文", "endState", "结尾状态", "shootNotes", "拍摄备注");
+            "summary", "概要", "content", "正文", "endState", "结尾状态", "shootNotes", "拍摄备注",
+            "characters", "角色表");
 
     /** 镜头的可写字段（与 ShotLensService.update 的白名单一致） */
     private static final Set<String> LENS_EDITABLE = new LinkedHashSet<>(List.of(
@@ -1714,6 +1912,33 @@ public class AssistantExtraTools {
             case "shootNotes" -> pageTools.nvl(s.getShootNotes());
             default -> "";
         };
+    }
+
+    /**
+     * [v307] 把 scenes.characters 这类「JSON 字符串数组列」解析成名字列表。
+     * 解析失败/不是数组一律返回空表 —— 库里存在 '{@code {}}' 这种历史脏值，
+     * 抛异常会让「改角色表」整个失败，而正确行为是当作「当前没有角色」继续。
+     */
+    private List<String> jsonStringArray(String json) {
+        if (json == null || json.isBlank()) {
+            return new ArrayList<>();
+        }
+        List<String> out = new ArrayList<>();
+        try {
+            JsonNode n = om.readTree(json);
+            if (n == null || !n.isArray()) {
+                return out;
+            }
+            for (JsonNode x : n) {
+                String s = x.isTextual() ? x.asText("") : "";
+                if (!s.isBlank()) {
+                    out.add(s.trim());
+                }
+            }
+        } catch (Exception e) {
+            return new ArrayList<>();
+        }
+        return out;
     }
 
     private String lensField(ShotLens l, String f) {

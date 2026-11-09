@@ -1878,7 +1878,14 @@ public final class Dtos {
     /** 人像库单项。tags 是 JSON 数组字符串，前端自行 parse */
     public record PortraitDto(String id, String name, String source, String volcAssetId,
                               String imageUrl, Integer width, Integer height, String tags,
-                              Boolean enabled, Integer sortNo, Boolean isPublic, String createdAt) {
+                              Boolean enabled, Integer sortNo, Boolean isPublic, String createdAt,
+                              /* [v303] 该用户给这个形象绑的音色；null=没绑或绑的音色已不可用。
+                                 选形象时前端据此自动带出音色。 */
+                              String voiceType) {
+    }
+
+    /** [v303] 绑定/解绑形象音色。voiceType 传空串即解绑。 */
+    public record PortraitVoiceReq(String voiceType) {
     }
 
     public record PortraitListResp(java.util.List<PortraitDto> items) {
@@ -1906,5 +1913,178 @@ public final class Dtos {
     }
 
     public record PortraitEnabledReq(Boolean enabled) {
+    }
+
+    /* ================= [v293] 数字人口播（台词 → TTS → s2v） ================= */
+
+    /**
+     * 建任务入参。
+     *
+     * <p><b>dialogue 就是「数字人说什么」</b> —— 火山 s2v 没有文本字段，
+     * 服务端拿到它先合成音频再驱动口型。
+     *
+     * @param prompt     动作/表情描述（可选，**不决定台词**）
+     * @param resolution 720 / 1080
+     * @param voiceType  火山音色 ID，空则用配置默认音色
+     */
+    public record DigitalHumanGenReq(String imageUrl, String dialogue, String voiceType,
+                                     String prompt, String resolution, String portraitId) {
+    }
+
+    /**
+     * 任务状态（前端每秒轮一次，只回必要字段）。
+     *
+     * <p>[v296] 补 {@code updatedAt}：右侧任务栏的任务卡第 3 行要显示「总耗时」
+     * （= updatedAt - startedAt）。原来只给 createdAt，两者相等 → 耗时恒为 0 秒，
+     * 卡片看起来像坏了（任务跑了 3 分钟还显示 0s）。
+     */
+    public record DigitalHumanTaskDto(String id, String status, String currentStep, String imageUrl,
+                                      String dialogue, String audioUrl, String videoUrl,
+                                      String error, Integer creditsCost, Integer creditsRefunded,
+                                      String createdAt, String updatedAt) {
+    }
+
+    public record DigitalHumanTaskResp(DigitalHumanTaskDto task, Boolean reused) {
+    }
+
+    public record DigitalHumanListResp(java.util.List<DigitalHumanTaskDto> items) {
+    }
+
+    /**
+     * 台词试听：只做 TTS，不生成视频。
+     *
+     * <p>单独给一个接口是因为**试听不该扣视频的钱**（视频 0.3 元/秒）。
+     * 用户改台词往往要试好几次语气，每次都跑一遍视频等于烧钱。
+     */
+    public record DigitalHumanTtsReq(String dialogue, String voiceType) {
+    }
+
+    public record DigitalHumanTtsResp(Boolean ok, String audioUrl, String reason) {
+    }
+
+    /**
+     * 音色选项（给前端下拉用；voiceType 是火山 voice_type）。
+     *
+     * <p>[v301] 补 id / demoAudioUrl / source / status：音色改成用户级可维护之后，
+     * 下拉里要能区分「系统音色」和「我复刻的」「还在训练中」，
+     * 还要能就地试听（试听地址来自复刻接口或首次试听缓存）。
+     */
+    public record DigitalHumanVoiceDto(String voiceType, String label, String id,
+                                       String demoAudioUrl, String source, String status) {
+    }
+
+    public record DigitalHumanVoiceResp(java.util.List<DigitalHumanVoiceDto> voices,
+                                        Boolean ttsReady, String ttsHint) {
+    }
+
+    /* ================= [v301] 我的音色（用户级音色库） ================= */
+
+    /**
+     * 我的音色。
+     *
+     * <p>{@code source}：builtin/added=从系统池来的、bound=绑定的已有 ID、cloned=本站复刻。
+     * <p>{@code status}：ready/training/failed —— 复刻是异步训练，训练中不能选来合成。
+     */
+    public record MyVoiceDto(String id, String name, String voiceType, String resourceId,
+                             String source, String sourceLabel, String status, String statusLabel,
+                             String failReason, String demoAudioUrl, String sampleAudioUrl,
+                             String sampleText, Boolean enabled, Integer sortNo, String createdAt) {
+    }
+
+    /**
+     * 列表 + 池 + 两条前置状态。
+     *
+     * <p>🔴 {@code cloneReady} 与 {@code cloneNotReady} 必须分开说：
+     * 「声音复刻没开通」和「语音合成没配凭据」是两件事，
+     * 混成一句会让用户在同一处反复试错（v294b 的教训）。
+     */
+    public record MyVoiceListResp(java.util.List<MyVoiceDto> items, java.util.List<MyVoiceDto> pool,
+                                  Boolean cloneReady, String cloneNotReady,
+                                  Boolean ttsReady, String ttsNotReady,
+                                  /* [v301] 平台还剩几个可分配的音色位（槽位池），界面上显示「还剩 N 个复刻名额」 */
+                                  Integer slotFree) {
+    }
+
+    public record MyVoiceAddPoolReq(String poolId) {
+    }
+
+    public record MyVoiceBindReq(String name, String voiceType, String resourceId) {
+    }
+
+    public record MyVoiceRenameReq(String name) {
+    }
+
+    public record MyVoiceEnabledReq(Boolean enabled) {
+    }
+
+    public record MyVoicePreviewReq(String text) {
+    }
+
+    public record MyVoicePreviewResp(Boolean ok, String audioUrl, String reason) {
+    }
+
+    /**
+     * [v301] 槽位预检：用户填完槽位 ID 就能先问一句「这个 ID 对吗、还剩几次训练」。
+     *
+     * <p>存在的意义：不预检的话，用户要传完录音、勾完计费确认、点提交，才知道 ID 抄错了 ——
+     * 而这次错误提交有可能白烧一次训练名额。
+     *
+     * @param ok                  槽位可用（能查到、还有剩余次数）
+     * @param availableTrainTimes 剩余训练次数，查不到时为 null
+     * @param message             给人看的一句话（ok=false 时是原因）
+     */
+    public record MyVoiceProbeReq(String voiceType) {
+    }
+
+    public record MyVoiceProbeResp(Boolean ok, Integer availableTrainTimes, String message) {
+    }
+
+    /* ================= [v294] 火山语音合成配置（数字人口播的前置依赖） ================= */
+
+    /**
+     * 配置读取结果。
+     *
+     * <p><b>为什么只给 hasXxx 布尔、不回显凭据真值</b>：后台页面是浏览器打开的，
+     * 把 AccessToken 明文塞进响应体等于把密钥交到每个人的 DevTools 里。
+     * 前端拿到 {@code hasXxx=true} 就在输入框里显示「已配置（留空不修改）」。
+     *
+     * <p>但 {@code appId} 例外，明文返回：它只是火山语音应用的编号（不是密钥），
+     * 显示出来用户才能确认自己配的是哪个应用，否则填错了也看不出来。
+     */
+    public record VolcTtsConfigDto(String appId, String cluster, String defaultVoice, Boolean enabled,
+                                   Boolean hasAppId, Boolean hasAccessToken, Boolean hasApiKey,
+                                   String apiKeyResourceId, String updatedAt) {
+    }
+
+    public record VolcTtsConfigGetResp(VolcTtsConfigDto config) {
+    }
+
+    /**
+     * 保存配置：任一项留空/传掩码 = 不修改该项（沿用已存值）。
+     *
+     * <p>想停用不必清空凭证，把 {@code enabled} 关掉即可 —— 与「火山人像库」保持同一套约定，
+     * 免得两页行为不一致。
+     */
+    public record VolcTtsConfigSaveReq(String appId, String accessToken, String apiKey,
+                                       String cluster, String defaultVoice, Boolean enabled,
+                                       String apiKeyResourceId) {
+    }
+
+    /** 保存结果：ready=能否真的合成；message 必须说清「还缺哪一项」，否则用户只能干瞪眼 */
+    public record VolcTtsConfigSaveResp(Boolean ok, Boolean ready, String message) {
+    }
+
+    /**
+     * 试音入参。
+     *
+     * <p>用**真调一次合成**来验凭据，而不是只检查「字段非空」——
+     * 字段填对了但 AppID 和 Token 不是同一个应用，只有真发请求才暴露。
+     * 合成是成功才计费，失败不花钱，所以这个自检成本可控。
+     */
+    public record VolcTtsTestReq(String text, String voiceType) {
+    }
+
+    /** 试音结果：audioUrl 可直接播放，用户能当场听出音色对不对；失败时 reason 说明上游原话 */
+    public record VolcTtsTestResp(Boolean ok, String audioUrl, String message) {
     }
 }

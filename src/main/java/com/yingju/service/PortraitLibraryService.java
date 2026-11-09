@@ -5,14 +5,18 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yingju.common.ApiException;
 import com.yingju.entity.PortraitLibrary;
+import com.yingju.entity.PortraitVoiceBind;
+import com.yingju.entity.UserVoice;
 import com.yingju.entity.VolcAssetConfig;
 import com.yingju.mapper.PortraitLibraryMapper;
+import com.yingju.mapper.PortraitVoiceBindMapper;
 import com.yingju.mapper.VolcAssetConfigMapper;
 import com.yingju.storage.DynamicStorageService;
 import com.yingju.util.Secure;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.multipart.MultipartFile;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -30,9 +34,12 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -65,10 +72,19 @@ public class PortraitLibraryService {
     private static final String PATH_PREFIX = "uploads/portraits/";
     /** 单图下载上限（火山图片素材 < 30MB，这里给 40MB 冗余） */
     private static final long MAX_DOWNLOAD_BYTES = 40L * 1024 * 1024;
+    /** [v300] 用户自行上传的单图上限（手机原图普遍 3~8MB，10MB 足够） */
+    private static final long MAX_UPLOAD_BYTES = 10L * 1024 * 1024;
+    /** [v300] 单个用户的私有形象数量上限：防刷（每次上传都占存储 + 出网带宽） */
+    private static final int MAX_PER_USER = 200;
 
     private final PortraitLibraryMapper mapper;
     private final VolcAssetConfigMapper volcConfigMapper;
     private final DynamicStorageService storage;
+    /* [v303] 形象 ↔ 音色 绑定 */
+    private final PortraitVoiceBindMapper bindMapper;
+    /* [v303] 校验「绑定的音色现在还能不能用」。走 UserVoiceService.selectable ——
+       和口播下拉同一个口径，避免「下拉里没有、绑定却说可用」。 */
+    private final UserVoiceService userVoices;
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(15)).build();
@@ -78,10 +94,116 @@ public class PortraitLibraryService {
 
     public PortraitLibraryService(PortraitLibraryMapper mapper,
                                   VolcAssetConfigMapper volcConfigMapper,
-                                  DynamicStorageService storage) {
+                                  DynamicStorageService storage,
+                                  PortraitVoiceBindMapper bindMapper,
+                                  UserVoiceService userVoices) {
         this.mapper = mapper;
         this.volcConfigMapper = volcConfigMapper;
         this.storage = storage;
+        this.bindMapper = bindMapper;
+        this.userVoices = userVoices;
+    }
+
+    /* ===================== [v303] 形象 ↔ 音色 ===================== */
+
+    /**
+     * 某个用户给各形象绑的音色：{@code portraitId -> voiceType}。
+     *
+     * <p>🔴 必须过滤掉「已经不能用的音色」：音色被删了、下架了、还在训练、或因槽位回收失效时，
+     * 这里若照原样返回，下游选形象会自动选中一个下拉里不存在的值 ——
+     * 界面看着像什么都没选，点生成却带着一个死音色去请求。
+     *
+     * @return 只含「当前确实可用」的绑定
+     */
+    public Map<String, String> voiceBinds(String userId) {
+        Map<String, String> out = new HashMap<>();
+        if (userId == null || userId.isBlank()) return out;
+        Set<String> usable = usableVoiceTypes(userId);
+        for (PortraitVoiceBind b : bindMapper.selectList(
+                new LambdaQueryWrapper<PortraitVoiceBind>().eq(PortraitVoiceBind::getUserId, userId))) {
+            if (b.getPortraitId() != null && usable.contains(b.getVoiceType())) {
+                out.put(b.getPortraitId(), b.getVoiceType());
+            }
+        }
+        return out;
+    }
+
+    /** 单个形象的绑定（给「上传/改名」这种单条返回的接口用） */
+    public String voiceBindOf(String userId, String portraitId) {
+        if (userId == null || portraitId == null) return null;
+        PortraitVoiceBind b = bindMapper.selectOne(new LambdaQueryWrapper<PortraitVoiceBind>()
+                .eq(PortraitVoiceBind::getUserId, userId)
+                .eq(PortraitVoiceBind::getPortraitId, portraitId).last("limit 1"));
+        if (b == null) return null;
+        return usableVoiceTypes(userId).contains(b.getVoiceType()) ? b.getVoiceType() : null;
+    }
+
+    /** 按 id 取一条（不存在返回 null）。[v303] 绑定音色后要把整条回给前端刷新卡片。 */
+    public PortraitLibrary get(String id) {
+        return id == null || id.isBlank() ? null : mapper.selectById(id);
+    }
+
+    /**
+     * 绑定 / 解绑。{@code voiceType} 为空即解绑。
+     *
+     * <p>绑的是「我的音色」里的某个，所以必须校验归属 —— 否则可以拿任意音色 ID 去打上游。
+     */
+    public void bindVoice(String userId, String portraitId, String voiceType) {
+        PortraitLibrary p = mapper.selectById(portraitId);
+        if (p == null) {
+            throw ApiException.notFound("形象不存在");
+        }
+        if (p.getUserId() != null && !p.getUserId().equals(userId)) {
+            throw ApiException.badRequest("只能给自己的形象绑定音色");
+        }
+        String vt = voiceType == null ? "" : voiceType.trim();
+        if (vt.isEmpty()) {
+            bindMapper.delete(new LambdaQueryWrapper<PortraitVoiceBind>()
+                    .eq(PortraitVoiceBind::getUserId, userId)
+                    .eq(PortraitVoiceBind::getPortraitId, portraitId));
+            return;
+        }
+        if (!usableVoiceTypes(userId).contains(vt)) {
+            throw ApiException.badRequest("这个音色现在不可用（可能已删除、下架或还在训练），请换一个");
+        }
+        PortraitVoiceBind old = bindMapper.selectOne(new LambdaQueryWrapper<PortraitVoiceBind>()
+                .eq(PortraitVoiceBind::getUserId, userId)
+                .eq(PortraitVoiceBind::getPortraitId, portraitId).last("limit 1"));
+        PortraitVoiceBind b = new PortraitVoiceBind();
+        b.setUserId(userId);
+        b.setPortraitId(portraitId);
+        b.setVoiceType(vt);
+        b.setUpdatedAt(new Date());
+        if (old == null) {
+            bindMapper.insert(b);
+        } else {
+            /* 联合主键没有单列 id，updateById 用不了，只能按两列条件更新 */
+            bindMapper.update(b, new LambdaQueryWrapper<PortraitVoiceBind>()
+                    .eq(PortraitVoiceBind::getUserId, userId)
+                    .eq(PortraitVoiceBind::getPortraitId, portraitId));
+        }
+        log.info("[v303] 形象 {} 绑定音色 {}（user={}）", portraitId, vt, userId);
+    }
+
+    /**
+     * 该用户当前真正可用的音色 ID 集合。
+     *
+     * <p>🔴 直接复用 {@link UserVoiceService#selectable}，不要自己查表 ——
+     * 口播下拉用的就是它（我的启用的；一条都没有时回落系统池）。
+     * 早先这里自己写了一份「自己 + 系统池」的查询，结果用户下架了自己的那份后，
+     * 下拉里已经没有它、绑定校验却还说可用，选形象时自动选中了一个下拉里不存在的值。
+     */
+    private Set<String> usableVoiceTypes(String userId) {
+        Set<String> out = new HashSet<>();
+        for (UserVoice v : userVoices.selectable(userId)) {
+            /* 训练中/失败的不能绑：绑了也用不了 */
+            if (v.getVoiceType() != null && !v.getVoiceType().isBlank()
+                    && "ready".equals(v.getStatus())
+                    && (v.getEnabled() == null || v.getEnabled() == 1)) {
+                out.add(v.getVoiceType().trim());
+            }
+        }
+        return out;
     }
 
     /* ===================== 查询 ===================== */
@@ -209,6 +331,98 @@ public class PortraitLibraryService {
 
         log.info("[v292] 人像入库 asset={} -> {} ({}x{})", assetId, localUrl, w, h);
         return new ImportResult(assetId, true, "", localUrl, null);
+    }
+
+    /* ===================== [v300] 用户自行上传 ===================== */
+
+    /**
+     * [v300] 上传一张本机图片作为形象。
+     *
+     * <p><b>为什么必须有这个方法：</b>v292 只做了「粘贴火山 asset ID 导入」，
+     * 对普通用户是死路 —— 他们连方舟控制台都没有。形象库要真的能用，
+     * 就得让用户把自己手里的人像照直接传上来。
+     *
+     * <p><b>尺寸为什么直接拒而不是只警告：</b>s2v（OmniHuman）要求宽高 300~6000px，
+     * 小于 300 是**硬失败**（上游必报错），用户改了也没用，不如当场说清楚；
+     * 导入路径之所以只 warn，是因为那是批量粘贴、一条不合规不该中断整批。
+     *
+     * @param userId 归属用户；<b>私有形象</b>（与管理员导入的公共形象 user_id=NULL 区分）
+     */
+    public PortraitLibrary upload(String userId, MultipartFile file, String name) {
+        if (file == null || file.isEmpty()) {
+            throw ApiException.badRequest("请选择要上传的图片");
+        }
+        String fname = file.getOriginalFilename() == null ? "" : file.getOriginalFilename().toLowerCase(Locale.ROOT);
+        if (!fname.matches(".*\\.(jpe?g|png|webp)$")) {
+            throw ApiException.badRequest("仅支持 jpg / png / webp 格式");
+        }
+        if (file.getSize() > MAX_UPLOAD_BYTES) {
+            throw ApiException.badRequest("图片超过 10MB，请压缩后再上传");
+        }
+        long owned = mapper.selectCount(new LambdaQueryWrapper<PortraitLibrary>()
+                .eq(PortraitLibrary::getUserId, userId));
+        if (owned >= MAX_PER_USER) {
+            throw ApiException.badRequest("形象数量已达上限（" + MAX_PER_USER + " 个），请先删除不用的");
+        }
+
+        byte[] data;
+        try {
+            data = file.getBytes();
+        } catch (Exception e) {
+            throw ApiException.badRequest("读取上传文件失败，请重试");
+        }
+
+        // 尺寸校验：读不出宽高（如 JDK 不支持 webp）时不误拦，交给上游判
+        int[] wh = readImageSize(data);
+        int w = wh[0], h = wh[1];
+        if (w > 0 && h > 0) {
+            if (w < 300 || h < 300) {
+                throw ApiException.badRequest("图片太小（" + w + "×" + h + "），宽高至少 300px");
+            }
+            if (w > 6000 || h > 6000) {
+                throw ApiException.badRequest("图片太大（" + w + "×" + h + "），宽高不要超过 6000px");
+            }
+        }
+
+        String ext = guessExt(fname, data);
+        String path = PATH_PREFIX + Secure.uuid() + "." + ext;
+        String localUrl;
+        try {
+            localUrl = storage.put(path, data, "image/" + ("jpg".equals(ext) ? "jpeg" : ext));
+        } catch (Exception e) {
+            log.error("[v300] 形象上传落存储失败 userId={}", userId, e);
+            throw ApiException.badRequest("图片保存失败，请重试");
+        }
+
+        PortraitLibrary p = new PortraitLibrary();
+        p.setId(Secure.uuid());
+        p.setName(trimName(name, fname));
+        p.setSource("upload");
+        p.setVolcAssetId(null);
+        p.setImageUrl(localUrl);
+        p.setWidth(w > 0 ? w : null);
+        p.setHeight(h > 0 ? h : null);
+        p.setTags("[]");
+        p.setEnabled(1);
+        p.setSortNo(0);
+        p.setUserId(userId);
+        Date now = new Date();
+        p.setCreatedAt(now);
+        p.setUpdatedAt(now);
+        mapper.insert(p);
+
+        log.info("[v300] 用户上传形象 userId={} {} ({}x{}) -> {}", userId, fname, w, h, localUrl);
+        return p;
+    }
+
+    /** 名称：用户给了就用用户的，没给就取文件名（去掉扩展名），都空则留空由前端显示「未命名」 */
+    private String trimName(String name, String fname) {
+        String n = name == null ? "" : name.trim();
+        if (n.isEmpty() && !fname.isEmpty()) {
+            int dot = fname.lastIndexOf('.');
+            n = dot > 0 ? fname.substring(0, dot) : fname;
+        }
+        return n.length() > 120 ? n.substring(0, 120) : n;
     }
 
     /* ===================== 编辑 ===================== */

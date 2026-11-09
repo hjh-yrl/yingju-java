@@ -64,6 +64,10 @@ public class AssistantToolService {
     private final AssistantPageTools pageTools;
     /** [v253] 缺口补齐工具的执行器（导出/流水线/幕/镜头/提示词/音色/配音任务） */
     private final AssistantExtraTools extraTools;
+    /** [v305] 体检引擎：纯规则、不调模型、不花积分 */
+    private final com.yingju.service.audit.ProjectAuditService auditService;
+    /* [v306] 骨架免费，不走 BillingService —— 见 ScriptOutlineService 头部说明 */
+    private final ScriptOutlineService outlineService;
 
     /** 工具执行结果：forModel 回灌给模型；confirm 非空表示需要用户二次确认 */
     public record Outcome(boolean ok, String forModel, Map<String, Object> confirm, String pendingId) {
@@ -82,6 +86,20 @@ public class AssistantToolService {
 
     public Outcome run(String toolName, String argsJson, LoginUser user,
                        String conversationId, String ctxProjectId) {
+        /* 兼容旧调用：不知道页面 ⇒ 体检会按「全部可修」标注（与 v307 之前一致） */
+        return run(toolName, argsJson, user, conversationId, ctxProjectId, null);
+    }
+
+    /**
+     * [v307 自检] 多了个 {@code pageContext}：只服务 {@code audit_project}。
+     *
+     * <p>🔴 为什么必须传进来：工具是**按页面注入**给模型的。体检清单如果对所有任务都说
+     * 「用 generate_storyboard 修」，而用户此刻在「创作工作台」—— 模型手上根本没有那个工具，
+     * 它要么硬调（报未知工具），要么回「工具没接通 / 我做不到」。两种结果都在坑用户。
+     * 所以清单必须**当场按页面标注**，让模型知道「这条要告诉用户切页」而不是「我去调它」。
+     */
+    public Outcome run(String toolName, String argsJson, LoginUser user,
+                       String conversationId, String ctxProjectId, String pageContext) {
         JsonNode args = readJson(argsJson);
         try {
             /* [v249b] 三页工具（剧本/分镜/资产）走独立执行器。
@@ -99,6 +117,9 @@ public class AssistantToolService {
                         queryProjectDetail(args, user, ctxProjectId);
                 case AssistantToolRegistry.T_QUERY_PIPELINE -> queryPipeline(args, user, ctxProjectId);
                 case AssistantToolRegistry.T_QUERY_POINTS -> queryPoints(user);
+                case AssistantToolRegistry.T_AUDIT_PROJECT ->
+                        auditProject(args, user, ctxProjectId, pageContext);
+                case AssistantToolRegistry.T_OUTLINE_SCRIPT -> outlineScript(args, user, ctxProjectId);
                 case AssistantToolRegistry.T_UPDATE_PROJECT ->
                         prepareUpdate(args, user, conversationId, ctxProjectId);
                 default -> new Outcome(false, "{\"error\":\"未知工具 " + toolName + "\"}", null, null);
@@ -145,8 +166,313 @@ public class AssistantToolService {
         return new Outcome(true, json(out), null, null);
     }
 
-    private Outcome queryProjectDetail(JsonNode args, LoginUser user, String ctxProjectId) {
+    /**
+     * [v305] 给前端面板用的体检结果（不经过模型）。
+     *
+     * <p>和 {@link #auditProject} 的区别：那个是「给模型看的」，带 hint 提示词；
+     * 这个是「给 UI 渲染的」，要扁平的、能直接画成清单的结构。
+     * 两者共用同一个 {@code ProjectAuditService}，判据只有一份真相。
+     */
+    public Map<String, Object> auditForUi(String projectId, LoginUser user,
+                                          String domainRaw, String severityRaw) {
+        /* 兼容旧调用（不带页面）：视为「不认识当前页」→ 所有工具都算可用 */
+        return auditForUi(projectId, user, domainRaw, severityRaw, null);
+    }
+
+    /**
+     * [v307 自检] 多了一个 {@code pageContext}：清单在任何项目页都会显示，但工具是按页注入的。
+     *
+     * <p>🔴 不传这个参数的后果，实测过一次：用户在「创作工作台」点了清单上的
+     * 「给这个角色建资产」，而 {@code create_asset} 只在资产页注入 → 模型手上没工具，
+     * 只能回「这件事我做不到」。用户原话：「既然做不到的功能就不要在里面啊」。
+     *
+     * <p>所以每条任务现在除了 {@code fixWith}，还带一个 {@code fixableHere}：
+     * 表示「在用户此刻这个页面上，点了能不能真的修」。前端只认这个字段，不再自己猜。
+     */
+    public Map<String, Object> auditForUi(String projectId, LoginUser user,
+                                          String domainRaw, String severityRaw, String pageContext) {
+        Project p = projectService.requireOwned(projectId, user);
+
+        com.yingju.service.audit.ProjectAuditService.Domain domain = null;
+        if (domainRaw != null && !domainRaw.isBlank()) {
+            try {
+                domain = com.yingju.service.audit.ProjectAuditService.Domain.valueOf(domainRaw.trim());
+            } catch (IllegalArgumentException ignore) {
+                /* 不认识的域 → 当全部，不要让前端因为参数问题拿不到数据 */
+            }
+        }
+        com.yingju.service.audit.ProjectAuditService.Severity sev = null;
+        if (severityRaw != null && !severityRaw.isBlank()) {
+            try {
+                sev = com.yingju.service.audit.ProjectAuditService.Severity.valueOf(severityRaw.trim().toUpperCase());
+            } catch (IllegalArgumentException ignore) {
+                /* 同上 */
+            }
+        }
+
+        var report = auditService.audit(projectId, p.getName(), domain, sev);
+
+        /* 🔴 [v306] 这里**复用 aggregate**，不再自己拼一遍。
+           上一版 UI 侧另写了一套构造逻辑，结果我给 aggregate 补了 allIds/batchLimit，
+           UI 侧还是 null —— 同一个判定写两份必然漂移（这次漂移的后果很重：
+           模型拿不到 allIds 就只能按类型全量重生成，白烧积分）。
+           UI 只需要样本和计数，多余的 allIds 字段前端不读，留着无副作用。
+           🔴 [v307 自检] pageContext 必须传进来：不传的话 aggregate 里 fixableHere 恒为 true，
+           前端的「可修/需手动」判定直接失效 —— 实测就是这里漏传，16 条不可修项全被标成可修。 */
+        Map<String, Object> agg = aggregate(report, pageContext);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("projectId", projectId);
+        out.put("projectName", report.projectName());
+        out.put("totalTasks", agg.get("summary") instanceof Map<?, ?> s ? s.get("totalTasks") : 0);
+        out.put("totalRows", report.issues().size());
+        out.put("p0", report.summary().get("P0"));
+        out.put("p1", report.summary().get("P1"));
+        out.put("p2", report.summary().get("P2"));
+        /* fixableHere / fixHint 已在 aggregate 内统一算好，这里不要再算第二遍 */
+        out.put("tasks", agg.get("tasks"));
+        /* 把当前页面回给前端，便于排查「为什么这条不可点」时一眼对上 */
+        out.put("pageContext", pageContext == null ? "" : pageContext);
+        return out;
+    }
+
+    /**
+     * [v305] 项目体检。
+     *
+     * <p>🔴 两个关键取舍：
+     * <ol>
+     *   <li><b>归属校验先做</b>：走 {@code projectService.requireOwned}，助手不能越过租户隔离去看别人的项目。</li>
+     *   <li><b>只回摘要 + 前 20 条</b>：全量清单可能上百条，原样回灌会撑爆上下文并直接烧钱。
+     *       超过就告诉模型「还有 N 条没列出来」，让它按 domain/severity 收窄再看。</li>
+     * </ol>
+     */
+    private Outcome auditProject(JsonNode args, LoginUser user, String ctxProjectId) {
+        /* 兼容旧调用 */
+        return auditProject(args, user, ctxProjectId, null);
+    }
+
+    private Outcome auditProject(JsonNode args, LoginUser user, String ctxProjectId, String pageContext) {
         String pid = pickProjectId(args, ctxProjectId);
+        Project p = projectService.requireOwned(pid, user);
+
+        String domainRaw = args.path("domain").asText("").trim();
+        String sevRaw = args.path("severity").asText("").trim();
+        com.yingju.service.audit.ProjectAuditService.Domain domain = null;
+        if (!domainRaw.isEmpty()) {
+            try {
+                domain = com.yingju.service.audit.ProjectAuditService.Domain.valueOf(domainRaw);
+            } catch (IllegalArgumentException ignore) {
+                /* 模型传了不认识的值：当作「全部」，不要因此报错让它卡住 */
+            }
+        }
+        com.yingju.service.audit.ProjectAuditService.Severity sev = null;
+        if (!sevRaw.isEmpty()) {
+            try {
+                sev = com.yingju.service.audit.ProjectAuditService.Severity.valueOf(sevRaw.toUpperCase());
+            } catch (IllegalArgumentException ignore) {
+                /* 同上 */
+            }
+        }
+
+        var report = auditService.audit(pid, p.getName(), domain, sev);
+
+        /* 🔴 [v305b] 必须按 code 聚合，不能把每条数据行都甩给模型。
+           实测踩坑：「彩运照人心」跑出 308 条，其中 A6（场地/道具缺主图）就占 274 条 ——
+           一个项目有 226 个道具没图，这是「还没批量生成」的正常状态，不是 274 个独立问题。
+           原样回灌的后果：模型被淹没、用户看到「308 个问题」直接不看了、上下文还白白烧钱。
+           所以：同类问题聚合成一条「任务」，带总数 + 前 3 个示例，让模型按任务说话。 */
+        return new Outcome(true, json(aggregate(report, pageContext)), null, null);
+    }
+
+    /**
+     * 把体检明细聚合成「可执行任务」视图。
+     *
+     * <p>保留单条明细在 {@link com.yingju.service.audit.ProjectAuditService.Report} 里（批量修复要用），
+     * 但给模型看的是聚合结果 —— 模型的职责是解释和决策，不是逐行复述。
+     */
+    /**
+     * [v307 自检] 工具 → 「去哪个页面能操作」的人话。
+     *
+     * <p>🔴 基础工具全页可用，走到这里说明它确实被页面收起来了；万一反查不到（新加工具忘了配
+     * PAGE_EXTRAS），宁可说「对应页面」也不要说出一个错的页面名 —— 让用户白跑一趟比含糊更糟。
+     */
+    private String pageForTool(String toolName) {
+        List<String> pages = AssistantToolRegistry.pagesForTool(toolName);
+        return pages.isEmpty() ? "对应页面" : pages.get(0);
+    }
+
+    private Map<String, Object> aggregate(com.yingju.service.audit.ProjectAuditService.Report report) {
+        /* 兼容旧调用：不传页面 → fixableHere 一律 true（等价于 v307 之前的语义） */
+        return aggregate(report, null);
+    }
+
+    /**
+     * @param pageContext [v307 自检] 用户当前页面。非空时额外给出每条任务的 {@code fixableHere}
+     *                    与 {@code fixHint}：告诉模型「这条在你手上能修」还是「这条要引导用户切页」。
+     *                    🔴 不给这个信息，模型看到 fixWith 就会直接去调 —— 而工具是按页注入的，
+     *                    调不到它只能回「工具没接通 / 我做不到」。用户的投诉正是这么来的。
+     */
+    private Map<String, Object> aggregate(com.yingju.service.audit.ProjectAuditService.Report report,
+                                          String pageContext) {
+        /* 按 code 分组，顺序沿用已排好的严重度（issues 已按 severity 排过） */
+        Map<String, List<com.yingju.service.audit.ProjectAuditService.Issue>> byCode = new LinkedHashMap<>();
+        for (var i : report.issues()) {
+            byCode.computeIfAbsent(i.code(), k -> new ArrayList<>()).add(i);
+        }
+
+        List<Map<String, Object>> tasks = new ArrayList<>();
+        int sampleLimit = 3;
+        for (var e : byCode.entrySet()) {
+            List<com.yingju.service.audit.ProjectAuditService.Issue> group = e.getValue();
+            var first = group.get(0);
+
+            Map<String, Object> t = new LinkedHashMap<>();
+            t.put("severity", first.severity().name());
+            t.put("domain", first.domain().name());
+            t.put("code", e.getKey());
+            t.put("count", group.size());
+            /* 同一类问题的说法是统一的（只是对象不同），取第一条的措辞即可 */
+            /* [v305b] fact 不带主语，数量由前端/模型拼。带 unit 才能拼成「19 集」而不是「19 个」 */
+            t.put("fact", first.fact());
+            t.put("unit", first.unit());
+            t.put("suggest", first.suggest());
+            t.put("fixWith", first.toolName());
+            /* [v307 自检] 🔴 关键：告诉模型「这条工具此刻在你手上吗」。
+               工具按页面注入，fixWith 只是「理论上该用哪个」，不代表现在能用。
+               不给这个标志，模型看到名字就去调，调不到只能回「工具没接通」→ 用户以为平台坏了。 */
+            boolean fixableHere = AssistantToolRegistry.availableOnPage(pageContext, first.toolName());
+            t.put("fixableHere", fixableHere);
+            if (!first.toolName().isBlank() && !fixableHere) {
+                /* 给出人话指引：模型可以据此说「这个要切到 X 页我才能做」，而不是「我做不到」 */
+                t.put("fixHint", "这条要在「" + pageForTool(first.toolName()) + "」才能操作，"
+                        + "当前页面拿不到这个工具；如实告诉用户去哪，不要说自己做不到。");
+            }
+
+            List<Map<String, Object>> samples = new ArrayList<>();
+            for (var i : group) {
+                if (samples.size() >= sampleLimit) {
+                    break;
+                }
+                Map<String, Object> s = new LinkedHashMap<>();
+                /* [v306] 同时给两套键名：模型侧历史上用 object/targetId，
+                   UI 侧（AssistantSample）用 name/id。两边共用本方法后，
+                   少给一套就会静默变成 undefined —— 面板上「样本名」整列空白。 */
+                s.put("object", i.objectName());
+                s.put("targetId", i.objectId());
+                s.put("name", i.objectName());
+                s.put("id", i.objectId());
+                /* [v307] 🔴 工具除主键外还要的额外必填参数（A4 → review_asset_image 要 imageId）。
+                   只给 targetId 时模型拼不出合法调用，只能回「这件事我做不到」—— 用户原话就是这么被气到的。
+                   没有额外参数时给空 map，别给 null：前端 Object.keys(null) 会抛。 */
+                s.put("fixArgs", i.fixArgs() == null ? Map.of() : i.fixArgs());
+                samples.add(s);
+            }
+            t.put("samples", samples);
+            t.put("moreThanSamples", group.size() > sampleLimit);
+            /* [v307] 有额外参数的任务单独标出来，让模型知道「不能只传主键」。
+               实测 A4 的 review_asset_image 同时要 assetId 和 imageId，只给主键必然组装失败。 */
+            boolean hasExtra = group.stream().anyMatch(i -> i.fixArgs() != null && !i.fixArgs().isEmpty());
+            t.put("needsExtraArgs", hasExtra);
+            /* [v306] 🔴 原先是「≤10 条才给 allIds」，但 A6 有 226 条 → 模型一个 ID 都拿不到，
+               于是只能退化成「按类型全量重生成」，白烧积分还修不掉问题。
+               改成：能一次干完的上限内全给（BATCH_ASSET_LIMIT=30，与工具上限对齐），
+               超出的给前 30 个 + 明确告诉模型「一次最多 30 个，剩下的分批」。
+               不给足 ID，模型就没有「精确修」的可能，只能猜 —— 那等于没修。 */
+            int cap = AssistantToolRegistry.BATCH_ASSET_LIMIT;
+            List<String> allIds = group.size() <= cap
+                    ? group.stream().map(com.yingju.service.audit.ProjectAuditService.Issue::objectId).toList()
+                    : group.stream().limit(cap)
+                    .map(com.yingju.service.audit.ProjectAuditService.Issue::objectId).toList();
+            t.put("allIds", allIds);
+            t.put("idsTruncated", group.size() > cap);
+            t.put("batchLimit", cap);
+            tasks.add(t);
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("projectId", report.projectId());
+        out.put("project", report.projectName());
+        /* summary 报的是「任务数」不是「数据行数」—— 这才是用户能感知的工作量 */
+        Map<String, Integer> sum = new LinkedHashMap<>();
+        for (String sev : List.of("P0", "P1", "P2")) {
+            int c = 0;
+            for (var e : byCode.entrySet()) {
+                if (e.getValue().get(0).severity().name().equals(sev)) {
+                    c += 1;
+                }
+            }
+            sum.put(sev + "_tasks", c);
+        }
+        sum.put("totalTasks", tasks.size());
+        sum.put("totalRows", report.issues().size());
+        out.put("summary", sum);
+        out.put("tasks", tasks);
+        if (tasks.isEmpty()) {
+            out.put("hint", "这个项目当前没有发现会影响出片的问题。如实告诉用户，不要编问题出来。");
+        } else {
+            out.put("hint", "summary.totalTasks 是问题「类」数，totalRows 是涉及的对象「个」数。"
+                    + "跟用户说的时候按类说（例如「274 个资产还没出图」是一条，不是 274 条），"
+                    + "再举 1~2 个例子。用户说修，就按 fixWith 调工具；"
+                    + "🔴 批量类的**必须把 allIds 原样传给工具的 assetIds/shotIds**，"
+                    + "让工具只处理这些对象。绝不要「按类型全量生成」——那会把已经有图的也重做一遍，白烧积分。"
+                    + "idsTruncated=true 说明还有更多，一次最多 batchLimit 个，修完再问用户要不要继续下一批。"
+                    /* [v307] 这一段是给 A4 这类「工具要的键不止主键」的规则兜底 */
+                    + "🔴 samples[].fixArgs 里是这条规则除主键外还需要的参数，调工具时**必须一起带上**"
+                    + "（例如 review_asset_image 要 assetId + imageId，fixArgs 里就有 imageId）。"
+                    + "needsExtraArgs=true 却只传了主键，调用一定会失败。");
+        }
+        return out;
+    }
+
+    /**
+     * [v306] 骨架候选：一次调用给 3 个方向，不扣积分。
+     *
+     * <p>🔴 归属校验照做 —— 虽然不花钱，但骨架是基于「这个项目」的设定生成的，
+     * 越权让助手读别人项目的信息同样不行。
+     *
+     * <p>🔴 失败要如实回空，不能编：模型挂了或 JSON 解析不出来时回 {@code outlines: []}
+     * 并附 hint 让模型说「这次没生成出来，要不要重试」。编 3 个假骨架比报错更糟 ——
+     * 用户会拿着假骨架去写整部剧本（那一步是要花 80000 token 的）。
+     */
+    private Outcome outlineScript(JsonNode args, LoginUser user, String ctxProjectId) {
+        String pid = pickProjectId(args, ctxProjectId);
+        Project p = projectService.requireOwned(pid, user);
+
+        String theme = args.path("theme").asText("").trim();
+        if (theme.isEmpty()) {
+            /* 退回项目自身的一句话简介：用户只说「给我几个方向」时不必逼他重复一遍设定 */
+            theme = p.getLogline() == null ? "" : p.getLogline().trim();
+        }
+        if (theme.isEmpty()) {
+            return new Outcome(false,
+                    "{\"error\":\"缺少 theme，且这个项目也没有一句话简介。先问用户想写什么，不要自己编设定。\"}",
+                    null, null);
+        }
+        String genre = args.path("genre").asText("").trim();
+        int eps = args.path("totalEpisodes").asInt(3);
+        eps = Math.min(Math.max(eps, 1), 99);
+
+        List<Map<String, Object>> outlines = outlineService.outline(theme, genre, eps, user.id());
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("projectId", pid);
+        out.put("project", p.getName());
+        out.put("theme", theme);
+        out.put("totalEpisodes", eps);
+        out.put("outlines", outlines);
+        out.put("billing", "免费（不扣积分）");
+        if (outlines.isEmpty()) {
+            out.put("hint", "这次没生成出来（模型或解析失败）。如实告诉用户「没生成成功，要不要再试一次」，"
+                    + "**绝对不要自己编 3 个骨架**充数。");
+        } else {
+            out.put("hint", "3 个方案是**不同方向**，不是同一个故事的不同说法。"
+                    + "每条只说 1 句核心钩子让用户挑，不要逐条念完（用户看不下去）。"
+                    + "用户选定后再调 generate_script 写整部 —— 那一步要花积分，必须走确认卡。");
+        }
+        return new Outcome(true, json(out), null, null);
+    }
+
+    private Outcome queryProjectDetail(JsonNode args, LoginUser user, String ctxProjectId) {        String pid = pickProjectId(args, ctxProjectId);
         Project p = projectService.requireOwned(pid, user);
 
         List<Episode> eps = episodeMapper.selectList(new LambdaQueryWrapper<Episode>()

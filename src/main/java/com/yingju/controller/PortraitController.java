@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
 
@@ -55,7 +56,10 @@ public class PortraitController {
         LoginUser u = user();
         List<PortraitLibrary> rows = service.list(u.id(), isAdmin(u),
                 includeDisabled != null && includeDisabled);
-        List<Dtos.PortraitDto> out = rows.stream().map(this::toDto).toList();
+        /* [v303] 绑定关系一次性取出（portraitId -> voiceType），避免每条一次查询 */
+        java.util.Map<String, String> binds = service.voiceBinds(u.id());
+        List<Dtos.PortraitDto> out = rows.stream()
+                .map(p -> toDto(p, binds.get(p.getId()))).toList();
         return new Dtos.PortraitListResp(out);
     }
 
@@ -79,6 +83,23 @@ public class PortraitController {
                 .toList();
         int ok = (int) results.stream().filter(PortraitLibraryService.ImportResult::ok).count();
         return new Dtos.PortraitImportResp(results.size(), ok, results.size() - ok, items);
+    }
+
+    /**
+     * [v300] 上传自己的形象图（multipart）。
+     *
+     * <p>普通用户拿不到火山 asset ID，v292 的「粘贴 ID 导入」对他们是死路 ——
+     * 这里让他们直接传自己手里的人像照。落库是<b>私有形象</b>（user_id=当前用户），
+     * 只有本人能改名/下架/删除，其他人看不到。
+     *
+     * <p>合规前置在<b>前端</b>（上传前必须勾选「拥有该肖像使用权」），
+     * 后端不再重复判 —— 但日志里记了 userId + 文件名，出问题可追。
+     */
+    @PostMapping("/portraits/upload")
+    public Dtos.PortraitDto upload(@RequestParam("file") MultipartFile file,
+                                  @RequestParam(value = "name", required = false) String name) {
+        LoginUser u = user();
+        return toDto(service.upload(u.id(), file, name));
     }
 
     /** 改名 / 改标签 */
@@ -109,7 +130,25 @@ public class PortraitController {
         return u.isAdmin();
     }
 
+    /**
+     * [v303] 给形象绑定/解绑一个音色（{@code voiceType} 传空即解绑）。
+     *
+     * <p>绑完下次选这个形象，口播弹窗会自动带出这个音色 —— 不用每次都重选。
+     */
+    @PutMapping("/portraits/{id}/voice")
+    public Dtos.PortraitDto bindVoice(@PathVariable("id") String id,
+                                      @RequestBody(required = false) Dtos.PortraitVoiceReq req) {
+        LoginUser u = user();
+        service.bindVoice(u.id(), id, req == null ? null : req.voiceType());
+        PortraitLibrary p = service.get(id);
+        return toDto(p, req == null ? null : req.voiceType());
+    }
+
     private Dtos.PortraitDto toDto(PortraitLibrary p) {
+        return toDto(p, p == null ? null : service.voiceBindOf(currentUserId(), p.getId()));
+    }
+
+    private Dtos.PortraitDto toDto(PortraitLibrary p, String voiceType) {
         return new Dtos.PortraitDto(
                 p.getId(),
                 p.getName() == null ? "" : p.getName(),
@@ -122,6 +161,13 @@ public class PortraitController {
                 p.getEnabled() != null && p.getEnabled() == 1,
                 p.getSortNo() == null ? 0 : p.getSortNo(),
                 p.getUserId() == null || p.getUserId().isBlank(),
-                com.yingju.util.Secure.fmtCn(p.getCreatedAt()));
+                com.yingju.util.Secure.fmtCn(p.getCreatedAt()),
+                voiceType == null || voiceType.isBlank() ? null : voiceType);
+    }
+
+    /** 列表要批量取绑定，单条接口才走 voiceBindOf（否则一次列表 22 次查询） */
+    private String currentUserId() {
+        LoginUser u = UserContext.get();
+        return u == null ? null : u.id();
     }
 }

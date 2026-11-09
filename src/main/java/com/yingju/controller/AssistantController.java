@@ -115,6 +115,29 @@ public class AssistantController {
         return toolService.reject(req.toolCallId(), user);
     }
 
+    /**
+     * [v305] 直连体检：**不经过大模型**，纯规则算完直接返回。
+     *
+     * <p>🔴 为什么不复用 {@code /assistant/chat}：面板一打开就要体检一次，
+     * 走模型意味着每次打开面板都跑一遍完整推理（多轮工具 + 生成）——
+     * 既慢（几秒起步）又每次都烧 token，用户只是打开看一眼也要付钱。
+     * 这个接口几百毫秒、零成本，可以随面板打开/切项目随便调。
+     *
+     * @param projectId 项目 ID
+     * @param domain    可选，只看某域 script/asset/shot
+     * @param severity  可选，只看某级 P0/P1/P2
+     */
+    @GetMapping("/assistant/audit")
+    public Map<String, Object> audit(@RequestParam("projectId") String projectId,
+                                     @RequestParam(name = "domain", required = false) String domain,
+                                     @RequestParam(name = "severity", required = false) String severity,
+                                     /* [v307 自检] 当前页面：决定每条任务「点了能不能真修」。
+                                        不传 = 不认识页面 = 全部按可修算（兼容旧调用）。 */
+                                     @RequestParam(name = "pageContext", required = false) String pageContext) {
+        LoginUser user = requireUser();
+        return toolService.auditForUi(projectId, user, domain, severity, pageContext);
+    }
+
     /* ==================== 会话 ==================== */
 
     @GetMapping("/assistant/conversations")

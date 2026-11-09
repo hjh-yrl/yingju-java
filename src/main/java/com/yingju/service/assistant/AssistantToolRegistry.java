@@ -39,6 +39,11 @@ public final class AssistantToolRegistry {
     public static final String T_UPDATE_PROJECT = "update_project_fields";
     /* [v252] 新建（用户实测发现「做不到」，补上） */
     public static final String T_CREATE_PROJECT = "create_project";
+    /* [v305] 项目体检：让助手「算」而不是「猜」。
+       用户问「哪个资产要优化 / 卡在哪一步」时先调它拿确定事实，不要自己扫 query_assets 猜。 */
+    public static final String T_AUDIT_PROJECT = "audit_project";
+    /* [v306] 先看骨架再写全剧本：3 个候选，不扣积分 */
+    public static final String T_OUTLINE_SCRIPT = "outline_script";
 
     /* 剧本（v250） */
     public static final String T_QUERY_SCRIPT = "query_script";
@@ -161,6 +166,9 @@ public final class AssistantToolRegistry {
 
     /** 单次批量改分镜的条数上限：防模型一次改一整集（几十条）把用户吓到 */
     public static final int BATCH_SHOT_LIMIT = 30;
+    /* [v306] 按 ID 补图的上限。和分镜批量保持一致：确认卡上的条目数超过 30 条，
+       用户根本没法逐条核对，批量确认就退化成「闭眼点确认」。超了就让用户分批/去资产页操作。 */
+    public static final int BATCH_ASSET_LIMIT = 30;
 
     /* ==================== 分类判定 ==================== */
 
@@ -307,6 +315,58 @@ public final class AssistantToolRegistry {
         return all;
     }
 
+    /**
+     * [v307 自检] 判定「工具 X 在页面 P 上到底能不能调」——**唯一真相**。
+     *
+     * <p>🔴 为什么必须单独抽成一个方法：体检清单在**任何项目页**都能看到（面板是全局挂载的），
+     * 但页面专属工具是按 {@link #PAGE_EXTRAS} 注入的。原先前端只判 {@code fixWith} 非空就
+     * 渲染成可点按钮 → 用户在「创作工作台」点「给角色建资产」，而 {@code create_asset} 不在
+     * 该页 extras 里 → 模型手上没这个工具 → 只能回「这件事我做不到」。用户当场就炸了。
+     *
+     * <p>所以这个判断**不能**在前端凭字段猜，也**不能**在体检规则里写死「某页可修」——
+     * 一旦两处各写一份，加个工具就会漂移。唯一做法是复用 {@link #definitions} 的真实过滤结果。
+     *
+     * @param pageContext 用户当前所在页面（前端 PAGE_LABELS 的中文名）
+     * @param toolName    体检规则声明的修法工具
+     * @return true = 当前页面确实注入了该工具，点了模型能真的调起来
+     */
+    public static boolean availableOnPage(String pageContext, String toolName) {
+        if (toolName == null || toolName.isBlank()) {
+            return false;
+        }
+        if (pageContext == null || pageContext.isBlank()) {
+            return true;
+        }
+        for (Map<String, Object> d : definitions(null, pageContext)) {
+            if (d.get("function") instanceof Map<?, ?> f && toolName.equals(String.valueOf(f.get("name")))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * [v307 自检] 反查「这个工具在哪些页面可用」—— 用于给模型/用户一句人话指引
+     * （「这个要切到「分镜管理」我才能操作」）。
+     *
+     * <p>🔴 由 {@link #PAGE_EXTRAS} 反推，不另写一份映射：写两份就一定会漂移，
+     * 而这类漂移的后果是模型让用户跳到错误的页面，比不说更糟。
+     *
+     * @return 可用的页面名列表；空 = 基础工具（全页可用）或未注册
+     */
+    public static List<String> pagesForTool(String toolName) {
+        if (toolName == null || toolName.isBlank()) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>();
+        for (var e : PAGE_EXTRAS.entrySet()) {
+            if (e.getValue().contains(toolName)) {
+                out.add(e.getKey());
+            }
+        }
+        return out;
+    }
+
     public static boolean burnsCredits(String toolName) {
         return BURNS_CREDITS.contains(toolName);
     }
@@ -364,6 +424,44 @@ public final class AssistantToolRegistry {
         list.add(fn(T_QUERY_POINTS,
                 "查当前用户的积分余额和最近的积分消耗记录。报价前先用它确认余额够不够。",
                 obj(Map.of(), List.of())));
+
+        /* [v305] 体检：不花积分、纯规则计算。
+           🔴 描述里必须写清「先用它」——否则模型会继续用 query_assets 捞数据自己猜（v252 的教训：
+           能力边界写不清，模型就按老习惯走）。 */
+        list.add(fn(T_AUDIT_PROJECT,
+                "【体检】一次性查出这个项目当前所有会影响出片的问题，返回按 P0/P1/P2 排好序的确定清单"
+                        + "（每条含：什么对象、什么事实、怎么修、用哪个工具修）。"
+                        + "不花积分、不调模型，几百毫秒返回。"
+                        + "用户问「哪里有问题 / 哪个资产要优化 / 这个项目卡在哪 / 剧本有什么问题」时，"
+                        + "**先用它拿事实**，不要自己拉 query_assets 之类的列表去猜。"
+                        + "剧本侧的 S1/S2/S3 已经覆盖「角色没建资产 / 说话人不在本幕 / 台词太长」，"
+                        + "问剧本问题也先用它，不要自己读两幕就下结论。"
+                        + "拿到清单后你只负责：翻译成人话、说明影响、按优先级给建议，必要时直接调 toolName 去修。",
+                obj(new LinkedHashMap<>(Map.of(
+                        "projectId", Map.of("type", "string", "description", "项目 ID"),
+                        "domain", Map.of("type", "string",
+                                "description", "只看某一域：script（剧本）/ asset（资产）/ shot（分镜）。省略=全部"),
+                        "severity", Map.of("type", "string",
+                                "description", "只看某一级：P0（立刻影响出片）/ P1 / P2。省略=全部"))),
+                        List.of("projectId"))));
+
+        /* [v306] 骨架先行。
+           🔴 存在的理由：直接 generate_script 预扣 80000 token，用户不满意只能整部重生成，
+           试 3 次就是 3 倍成本，所以用户根本不敢试。骨架是几百字的短文本，一次调用同时给 3 个方向，
+           用户在骨架上挑（看得动、改得起），选定后才花那 80000。
+           🔴 不扣积分：这条走 gateway 直调，不经过 BillingService 的扣费链路（用户已确认免费）。
+           所以它**不在** EXTRA_WRITE / EXTRA_BURNS 里，也不出确认卡。 */
+        list.add(fn(T_OUTLINE_SCRIPT,
+                "【先看骨架】给 3 个不同的故事骨架方案（各自：一句话钩子 / 主角处境 / 3 个关键转折 / "
+                        + "集末悬念），让用户挑一个方向再写全剧本。**不消耗积分**。"
+                        + "用户说「想不出怎么写 / 给我几个开头 / 先看看有哪些方向」时用它。"
+                        + "🔴 拿到方案后不要把 3 个都念一遍：每个只说 1 句核心钩子，让用户挑，"
+                        + "用户选定后再调 generate_script（那一步才花积分，且必须出确认卡）。",
+                obj(props("projectId", sprop("项目 ID" + ctx),
+                        "theme", sprop("题材/一句话设定（用户原话，不要自己编）"),
+                        "genre", sprop("类型，如 都市/悬疑/甜宠，可选"),
+                        "totalEpisodes", iprop("计划几集（影响骨架的节奏密度，默认 3）")),
+                        List.of("projectId", "theme"))));
 
         Map<String, Object> patchProps = new LinkedHashMap<>();
         patchProps.put("name", Map.of("type", "string", "description", "项目名（≤120 字）"));
@@ -690,11 +788,17 @@ public final class AssistantToolRegistry {
                         "title", sprop("幕标题（可选）")), List.of("episodeId"))));
 
         all.add(fn(T_UPDATE_SCENE,
-                "改某一幕的内容（标题/地点/日夜/内外景/概要/角色表/道具表/正文/结尾状态/拍摄备注）。不消耗积分。",
+                "改某一幕的内容（标题/地点/日夜/内外景/概要/角色表/正文/结尾状态/拍摄备注）。不消耗积分。"
+                        + "幕角色表（characters）是字符串数组，例：[\"苏薇\",\"老周\"]。",
                 obj(props("sceneId", sprop("幕 ID"),
                         "patch", Map.of("type", "object", "description",
                                 "要改的字段，只允许：title / place / dayNight / indoorOutdoor / summary / "
-                                        + "content / endState / shootNotes")),
+                                        + "content / endState / shootNotes / characters（字符串数组，幕角色表）",
+                                "properties", Map.of(
+                                        "characters", Map.of("type", "array",
+                                                "items", Map.of("type", "string"),
+                                                "description", "幕角色表，传完整名单（不是增量）。"
+                                                        + "用于「某角色在这一幕有台词却没被列进本幕角色」的修复")))),
                         List.of("sceneId", "patch"))));
 
         all.add(fn(T_DELETE_SCENE, "删除一幕及其下所有分镜。🔴 不可恢复；幕下还有分镜时要先跟用户确认。",
@@ -807,9 +911,15 @@ public final class AssistantToolRegistry {
                 obj(props("assetId", sprop("资产 ID")), List.of("assetId"))));
 
         all.add(fn(T_GENERATE_ASSETS_BATCH,
-                "按项目剧本批量生成资产图（人物/场地/道具）。🔴 按张计费（每张价格由后端算），"
-                        + "调用前必须让用户知道会生成多少张、总共多少积分。",
+                "批量生成资产图（人物/场地/道具）。🔴 按张计费（每张价格由后端算），"
+                        + "调用前必须让用户知道会生成多少张、总共多少积分。"
+                        + "两种用法：① 不传 assetIds —— 从剧本里抽「还没有的新资产」并出图；"
+                        + "② 传 assetIds —— **只给这几个已有资产补图**，这是体检清单里「缺主图」的标准修法，"
+                        + "不会重复生成已有图、不浪费积分。",
                 obj(props("projectId", sprop("项目 ID" + ctx),
+                        "assetIds", Map.of("type", "array", "items", Map.of("type", "string"),
+                                "description", "要补图的具体资产 ID 列表（来自 audit_project 的 samples/allIds）。"
+                                        + "传了就只处理这些，不再抽新候选。最多 " + BATCH_ASSET_LIMIT + " 个"),
                         "assetTypes", sprop("要生成哪几类，逗号分隔：character,location,prop（默认全选）"),
                         "modelCode", sprop("可选：指定图像模型")), List.of("projectId"))));
 

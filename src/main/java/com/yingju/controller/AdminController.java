@@ -36,17 +36,54 @@ public class AdminController {
     private final SysConfigService sysConfigService;
     /* [v292] 邮件服务配置（注册验证码走邮箱，参数后台可改、热生效） */
     private final com.yingju.mail.MailAdminService mailAdminService;
+    /* [v294] 火山语音合成配置（数字人口播依赖它把台词变成音频） */
+    private final com.yingju.service.VolcTtsService volcTtsService;
+    /* [v302] 音色槽位池：运维需要能手动对账、能看还剩几个位置 */
+    private final com.yingju.service.VoiceSlotService voiceSlotService;
+    private final com.yingju.service.VoiceSlotReconcileJob voiceSlotReconcile;
 
     public AdminController(AdminCatalogService catalogService, AdminOpsService opsService,
                            ModelFrontService modelFrontService, VolcAssetService volcAssetService,
                            SysConfigService sysConfigService,
-                           com.yingju.mail.MailAdminService mailAdminService) {
+                           com.yingju.mail.MailAdminService mailAdminService,
+                           com.yingju.service.VolcTtsService volcTtsService,
+                           com.yingju.service.VoiceSlotService voiceSlotService,
+                           com.yingju.service.VoiceSlotReconcileJob voiceSlotReconcile) {
         this.catalogService = catalogService;
         this.opsService = opsService;
         this.modelFrontService = modelFrontService;
         this.volcAssetService = volcAssetService;
         this.sysConfigService = sysConfigService;
         this.mailAdminService = mailAdminService;
+        this.volcTtsService = volcTtsService;
+        this.voiceSlotService = voiceSlotService;
+        this.voiceSlotReconcile = voiceSlotReconcile;
+    }
+
+    /* ---------------- [v302] 音色槽位池 ---------------- */
+
+    /**
+     * 手动跑一次槽位对账。
+     *
+     * <p>定时任务默认半小时一次。运维在火山控制台删掉几个音色后想让位置立刻可用，
+     * 总不能等半小时；排查「明明没人用却提示没位置」时也需要一个「现在就修」的按钮。
+     */
+    @PostMapping("/admin/voices/slot/reconcile")
+    public Map<String, Object> reconcileVoiceSlots() {
+        guard();
+        try {
+            return Map.of("ok", true, "fixed", voiceSlotReconcile.reconcile());
+        } catch (Exception e) {
+            /* 上游炸了不该回 500：管理页要能看到原因 */
+            return Map.of("ok", false, "message", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /** 槽位池现状：还剩几个可分配。对账前先看这里，才知道有没有泄漏。 */
+    @GetMapping("/admin/voices/slot/pool")
+    public Map<String, Object> voiceSlotPool() {
+        guard();
+        return Map.of("free", voiceSlotService.freeCount());
     }
 
     /* ---------------- tenants ---------------- */
@@ -422,7 +459,38 @@ public class AdminController {
         return opsService.migrateStorage(req);
     }
 
-    /* ---------------- [B6-需求3] 火山虚拟人像库配置 ---------------- */
+    /* ---------------- [v294] 火山语音合成配置（数字人口播前置） ---------------- */
+
+    /*
+     * 🔴 为什么这三条必须单独存在：数字人口播的台词靠 TTS 变成音频才有声音，
+     *    而 volc_tts_config 之前只有表、没有后台入口 —— 用户在数字人弹窗里点生成，
+     *    只会看到「请到后台填入 AppID / AccessToken」，但后台根本没有那个页面。
+     *    提示语指路到不存在的地方，比不提示更糟。
+     */
+
+    /** 读取火山语音合成配置（Token/Key 只回「有没有配」，真值不出库） */
+    @GetMapping("/admin/volc-tts-config")
+    public Dtos.VolcTtsConfigGetResp volcTtsConfig() {
+        guard();
+        return new Dtos.VolcTtsConfigGetResp(volcTtsService.adminGetConfig());
+    }
+
+    /** 保存配置（任一项留空 = 不修改该项） */
+    @PutMapping("/admin/volc-tts-config")
+    public Dtos.VolcTtsConfigSaveResp saveVolcTtsConfig(@RequestBody Dtos.VolcTtsConfigSaveReq req) {
+        LoginUser u = guard();
+        return volcTtsService.adminSaveConfig(u.id(), req);
+    }
+
+    /** 试音：真调一次合成验凭据（合成成功才计费，失败不扣钱） */
+    @PostMapping("/admin/volc-tts-config/test")
+    public Dtos.VolcTtsTestResp testVolcTts(@RequestBody(required = false) Dtos.VolcTtsTestReq req) {
+        guard();
+        return volcTtsService.adminTest(req == null ? null : req.text(),
+                req == null ? null : req.voiceType());
+    }
+
+
 
     /** 读取火山人像库配置（AK/SK 脱敏回显） */
     @GetMapping("/admin/volc-asset-config")
