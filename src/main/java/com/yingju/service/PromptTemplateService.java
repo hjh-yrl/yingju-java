@@ -81,6 +81,16 @@ public class PromptTemplateService {
     /** 造型反推：鞋子单品图 */
     public static final String NODE_ASSET_REVERSE_SHOES = "asset_reverse_shoes";
 
+    /* [v308] 形象换装：三个类目各一个**独立**节点码（同样遵守 v192 铁律）。
+       不复用上面的 asset_reverse_* ：那三条问的是「把身上这件**抠出来做成单品图**」，
+       这里问的是「把单品**穿回照片里这个人身上**」——方向相反，共用节点会互相覆盖内置文案。 */
+    /** 形象换装：换服饰 */
+    public static final String NODE_FIGURE_DRESS_OUTFIT = "figure_dress_outfit";
+    /** 形象换装：换发型 */
+    public static final String NODE_FIGURE_DRESS_HAIR = "figure_dress_hair";
+    /** 形象换装：换鞋子 */
+    public static final String NODE_FIGURE_DRESS_SHOES = "figure_dress_shoes";
+
     /* [v268] 跳舞复刻：两个档位各一个**独立**节点码。
        为什么不共用一个节点再靠占位符切分支：`applyOrDefault` 的语义是「库里有启用模板就整体替换内置文案」，
        共用一个节点 = 用户在后台改「标准」会连「增强」一起改掉，两个档位就没区别了（v192 铁律：
@@ -110,6 +120,7 @@ public class PromptTemplateService {
                 NODE_VIDEO_REVERSE, NODE_PROMPT_EXPAND, NODE_PROMPT_OPTIMIZE, NODE_STYLE_LAYER,
                 NODE_ASSET_EXTRACT,
                 NODE_ASSET_REVERSE_OUTFIT, NODE_ASSET_REVERSE_HAIR, NODE_ASSET_REVERSE_SHOES,
+                NODE_FIGURE_DRESS_OUTFIT, NODE_FIGURE_DRESS_HAIR, NODE_FIGURE_DRESS_SHOES,
                 NODE_REPLICA_PROMPT_STANDARD, NODE_REPLICA_PROMPT_ENHANCE,
                 /* [v271] ScriptWorkflowService 里的五阶段 + 角色描绘 */
                 com.yingju.service.workflow.ScriptWorkflowService.NODE_BRAINSTORM,

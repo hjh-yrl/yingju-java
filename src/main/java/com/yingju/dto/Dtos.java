@@ -2087,4 +2087,95 @@ public final class Dtos {
     /** 试音结果：audioUrl 可直接播放，用户能当场听出音色对不对；失败时 reason 说明上游原话 */
     public record VolcTtsTestResp(Boolean ok, String audioUrl, String message) {
     }
+
+    /* ---------------- [v308] 形象换装 ---------------- */
+
+    /**
+     * 照片上传 + 校验结果。
+     *
+     * <p>🔴 {@code checked} 与 {@code ok} 是两个不同的判断，前端必须都看：
+     * <ul>
+     *   <li>{@code checked=false} → <b>没校验成功</b>（上游不可用/解析失败），提示「稍后重试」，不要怪照片；</li>
+     *   <li>{@code checked=true, ok=false} → 校验跑了，<b>照片确实不能用</b>，直接展示 {@code reason} 让用户重拍。</li>
+     * </ul>
+     * 把两者混成一个 boolean，就会出现「网络抖了一下却提示你照片里没有人」。
+     *
+     * @param box 人脸框，0~1000 归一化坐标 [左上x, 左上y, 宽, 高]；前端按百分比定位，别按像素
+     */
+    public record FigurePhotoResp(String imageUrl, Integer width, Integer height,
+                                  Boolean checked, Boolean ok, Integer faceCount,
+                                  Boolean frontFace, Boolean sharp, String framing,
+                                  String gender, List<Double> box, String reason) {
+    }
+
+    /** 预置单品（服饰/发型/鞋子）。{@code platform=true} 表示运营预置，用户不可删改 */
+    public record LookItemDto(String id, String category, String name, String imageUrl,
+                              String styleTag, String gender, String tags,
+                              Boolean enabled, Integer sortNo, Boolean platform) {
+    }
+
+    public record LookItemListResp(List<LookItemDto> items) {
+    }
+
+    /** 换装请求：三件至少选一件；{@code modelCode} 留空则用默认图像模型 */
+    public record FigureDressReq(String baseImageUrl, String outfitId, String hairId,
+                                 String shoesId, String modelCode) {
+    }
+
+    /** 换装记录（过程 + 结果） */
+    public record FigureOutfitDto(String id, String status, String baseImageUrl, String resultUrl,
+                                  String portraitId, String outfitId, String hairId, String shoesId,
+                                  String modelCode, String errorReason, Integer creditsCost,
+                                  String createdAt) {
+    }
+
+    /**
+     * 换装记录列表。
+     *
+     * @param creditCost 当前单张图的价格，前端在「生成」按钮旁显示「消耗 N 积分」，
+     *                   别让用户点完才发现扣了多少
+     */
+    public record FigureOutfitListResp(List<FigureOutfitDto> items, Integer creditCost) {
+    }
+
+    /** 保存到形象库（名字留空则自动生成） */
+    public record FigureSaveReq(String name) {
+    }
+
+    /** 后台：新增单品（图片先用 {@code POST /admin/look-items/upload} 传好） */
+    public record LookItemCreateReq(String category, String name, String imageUrl,
+                                    String styleTag, String gender, String tags) {
+    }
+
+    /** 后台：改单品。字段传 null = 不改，传空串 = 清空 */
+    public record LookItemUpdateReq(String name, String styleTag, String gender,
+                                    Integer sortNo, String tags) {
+    }
+
+    public record LookItemEnabledReq(Boolean enabled) {
+    }
+
+    /** 后台：从一张人物照抠出某类单品（**付费**，一张图一份积分） */
+    public record LookExtractReq(String refImageUrl, String category, String modelCode) {
+    }
+
+    /** [v309] 凭空生成一件单品（运营批量造预置素材，不需要先有穿着它的人物照） */
+    public record LookGenerateReq(String prompt, String category, String modelCode) {
+    }
+
+    public record LookExtractResp(String imageUrl, Boolean simulated, Integer creditCost) {
+    }
+
+    /** 后台「从照片抠单品」可选的图像模型 */
+    public record LookItemModelDto(String modelCode, String modelName, Boolean isDefault) {
+    }
+
+    /**
+     * 删单品的真实结果。
+     *
+     * @param deleted  true=物理删除；false=因为被换装记录引用，只做了下架
+     * @param disabled true=现在是下架状态（前端要提示「已改为下架，历史记录还在」）
+     */
+    public record LookItemDeleteResp(Boolean deleted, Boolean disabled) {
+    }
 }

@@ -147,6 +147,22 @@ yingju:
     vision-model: qwen3.8-max     # 视觉理解模型（唯一实测可用通道：8api 的 qwen3.8-max 系列）
     vision-provider-id: ""        # 指定供应商 id；留空自动选（优先 type=llm 且 url 含 8api 的）
 
+  # [v308] 形象换装（上传照片 → 判断能不能用 → 换服饰/发型/鞋子）
+  figure:
+    # 🔴 故意与上面 reverse.vision-model 分开，不复用：
+    #    2026-11-09 实测 8api 对 qwen 全系（qwen3.8-max / qwen3.7-max / qwen3.8-flash / qwen3.5-plus）
+    #    一律 403「Please bind a phone number before using the API」，
+    #    而 deepseek-v4.1-flash 同账号同 key 返回 200 且实测能读图（纯色图能说出具体色调）。
+    #    两者准入状态不同，共用一个配置项会「改形象校验、顺带搞挂视频拆解」。
+    #    火山方舟的 doubao 视觉模型实测全 404（账号未开通），不能当兜底。
+    # 换绑方式：把这里改成任意「该 8api 账号下可用的多模态模型」即可，无需改代码。
+    vision-model: deepseek-v4.1-flash
+    # 换装专用图像模型。必须是「多参考图编辑 + 强保脸」的模型：
+    # 🔴 2026-11-09 实测全局默认的 gpt-image-2-c 做不到 —— 同一份报文（图1 原照片 + 图2 单品）给它，
+    #    产出把发型、衣服、背景全换了；换 doubao-seedream-5-0-pro 才按图2 换。
+    #    留空则退回「默认启用的图像模型」。
+    image-model: doubao-seedream-5-0-pro-260628
+
 logging:
   level:
     com.yingju: debug

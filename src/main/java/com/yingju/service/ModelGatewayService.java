@@ -1436,6 +1436,19 @@ public class ModelGatewayService {
         return provider != null && "ark-video".equalsIgnoreCase(nz(provider.getProtocol()));
     }
 
+    /**
+     * [v308] 是不是火山方舟的端点。
+     *
+     * <p><b>为什么按域名判而不是按 protocol 判</b>：seedream 这类**图像**模型挂在
+     * protocol=ark-video 的提供商下（同一个火山账号、同一个 key），但图像接口走的是
+     * {@code /api/v3/images/generations} 的扁平体，与 ark-video 的 {@code content[]} 协议完全不同。
+     * 按 protocol 判会把图像误当成视频协议处理；按域名判才对准「到底打到谁家」。
+     */
+    private static boolean isArkHost(ModelProvider provider) {
+        String url = provider == null ? "" : nz(provider.getApiUrl()).toLowerCase(Locale.ROOT);
+        return url.contains("volces.com");
+    }
+
     /** [v131] DashScope 原生视频提交：构建 input.media + parameters 结构，
      *  POST /api/v1/services/aigc/video-generation/video-synthesis，异步 X-DashScope-Async:enable */
     private VideoSubmitResult invokeDashScopeVideo(ModelCatalog model, String prompt, String size,
@@ -2196,6 +2209,22 @@ public class ModelGatewayService {
             body.remove("__voiceUrls");   /* [v218] 同上：音色参考只在 Ark content[] 里表达，扁平体不得透传 */
             body.remove("__refVideoUrls"); /* [v221] 参考视频同样只在 Ark content[] 里表达 */
             body.put("model", effectiveModel(model));
+
+            /* [v308] 🔴 火山方舟的**图像**接口只认单数 `image`（string 或 string[]）。
+               复数 `images` 不会报错，会被**静默忽略** —— 上游直接当纯文生图，产出与参考图毫无关系。
+               实测（2026-11-09 形象换装探针）：同一份报文走 `images` → 出图是一个跟原照片无关的路人；
+               改走 `image` 并故意给一个取不到的地址 → 上游立刻 400
+               `InvalidParameter ... Error while downloading`，反过来证明这个字段确实被读。
+               同一次排查还发现二个坑：Ark 默认给成品打「AI生成」水印（其余分支早就显式关掉了，
+               只有这条扁平分支漏了），所以这里补 `watermark=false`。
+               只对 Ark 生效：8api 那类 OpenAI 兼容中转认的是复数 `images`，不能一起改。 */
+            if ("image".equals(kind) && isArkHost(provider)) {
+                Object imgs = body.remove("images");
+                if (imgs != null) {
+                    body.put("image", imgs);
+                }
+                body.put("watermark", false);
+            }
         }
         String endpoint = base + path;
         String providerName = nz(provider.getName());

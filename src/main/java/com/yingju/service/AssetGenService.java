@@ -1593,6 +1593,18 @@ public class AssetGenService {
      */
     public SingleGenResult generateReverseLookImage(String userId, String projectId, String modelCode,
                                                     String prompt, List<String> refs) {
+        return generateReverseLookImage(userId, projectId, modelCode, prompt, refs, "资产生成-造型反推");
+    }
+
+    /**
+     * [v309] 同上，但**自定义计费节点名**。
+     *
+     * <p>为什么需要：这段逻辑被「预置单品素材生成」复用了 —— 传空 refs 就是「按描述凭空画一件单品」，
+     * 走的是同一条「透明底 + 扣费 + 失败退款」的管道。若节点名仍写死「造型反推」，
+     * 后台按节点统计成本时会把两件不相干的事算在一起。
+     */
+    public SingleGenResult generateReverseLookImage(String userId, String projectId, String modelCode,
+                                                    String prompt, List<String> refs, String nodeName) {
         ModelCatalog modelRow = catalogMapper.selectOne(new LambdaQueryWrapper<ModelCatalog>()
                 .eq(ModelCatalog::getModelCode, modelCode)
                 .eq(ModelCatalog::getStatus, "enabled")
@@ -1604,7 +1616,7 @@ public class AssetGenService {
             throw ApiException.badRequest("请选择图像类型模型");
         }
         return runImageGen(userId, projectId, modelCode, modelRow, prompt, "1:1", "1K", refs,
-                "资产生成-造型反推", true);
+                nodeName, true);
     }
 
     /* ================== [v230] 造型反推：改「任务 + 三个子任务并行」==================
@@ -2668,6 +2680,20 @@ public class AssetGenService {
      * 「明细永久 running + 钱已扣未退 + 任务永不收敛」，正是本轮用户报的那个 bug 的另一个入口。
      * 收口段的既定口径：**宁可只有钱没退（有 error 日志留痕、可人工补），也不能让状态机挂住。**
      */
+    /**
+     * [v309] 把「单张图的成本」退回去，供**生成成功后转存失败**的调用方使用。
+     *
+     * <p>为什么要暴露这个口子：{@code generateReverseLookImage} 成功返回时钱已经扣了，
+     * 调用方拿到图还要自己转存（写本站存储）。转存失败发生在该方法之外，
+     * 它内部的退款分支压根不会执行 —— 不退就是「钱扣了、图没到手」。
+     *
+     * <p>🔴 只在 {@code simulated=false} 时调用：演示渠道 {@code runImageGen} 内部已退过款，
+     * 再退一遍等于白送钱。
+     */
+    public void refundImageCost(String userId, String projectId, String modelCode, String nodeName) {
+        refund(userId, projectId, modelCode, imageCost(), nodeName);
+    }
+
     private void refund(String userId, String projectId, String modelName, int cost, String nodeName) {
         /* [v162e] 🔴 退款同样不能「读旧值再写回」。原写法：
                int balance = cur.getCredits() + cost;  update().set(credits, balance).eq(id);
